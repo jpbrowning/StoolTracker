@@ -1,0 +1,11 @@
+## Interface: 16001
+## Title: Stool Tracker
+## Notes: Adds a Guild Tax tab to the guild window: tracks what members earn and the tax they owe.
+## IconTexture: Interface\AddOns\StoolTracker\Icon.tga
+## Version: 0.5.10
+## SavedVariables: StoolTrackerDB
+
+Ed25519.lua
+Keys.lua
+Core.lua
+UI.lua
