@@ -33,7 +33,8 @@ IsGuildLeader = function() return leader end
 GetNumGuildMembers = function() return #roster end
 GetGuildRosterInfo = function(i) return roster[i][1], "rank", roster[i][2], roster[i][3], nil, nil, nil, nil, true end
 strtrim = function(s) return (s:gsub("^%s+", ""):gsub("%s+$", "")) end
-UnitName = function() return "Jo", "Smith" end
+local tradeWith = {}
+UnitName = function(unit) if unit == "NPC" then return unpack(tradeWith) end return "Jo", "Smith" end
 local myRank = 3
 GetGuildInfo = function() return "Guild", "r", myRank end
 GetNormalizedRealmName = function() return "Realm" end
@@ -89,6 +90,14 @@ StoolTrackerDB = {
 C_AddOns = { GetAddOnMetadata = function(name, field) assert(name == "StoolTracker" and field == "Version") return "0.5.9" end }
 local printed = {}
 print = function(text) printed[#printed + 1] = text end
+local played, chatShown = 1000, true
+RequestTimePlayed = function() fire("TIME_PLAYED_MSG", played, 10) end
+NUM_CHAT_WINDOWS = 1
+ChatFrame1 = {
+	IsEventRegistered = function() return chatShown end,
+	UnregisterEvent = function() chatShown = false end,
+	RegisterEvent = function() chatShown = true end,
+}
 local ns = {}
 assert(loadfile("Ed25519.lua"))("StoolTracker", ns)
 assert(loadfile("Keys.lua"))("StoolTracker", ns)
@@ -168,20 +177,23 @@ local function cod() inbox[8], subject[8], canReply[8] = 100, "COD Payment: x", 
 local function mail() inbox[9], canReply[9] = 100, true hooks.TakeInboxMoney(9) gain(100) end
 local function guildMail() inbox[11], canReply[11], sender[11] = 100, true, "Thief-Guy" hooks.TakeInboxMoney(11) gain(100) end
 local function outbid() inbox[10] = 100 hooks.TakeInboxMoney(10) gain(100) end
-local function trade() tradeMoney = 100 fire("TRADE_SHOW") fire("TRADE_ACCEPT_UPDATE", 1, 1) fire("TRADE_CLOSED") gain(100) end
+local function guildTrade() tradeWith = { "Thief", "Guy" } tradeMoney = 100 fire("TRADE_SHOW") fire("TRADE_ACCEPT_UPDATE", 1, 1) fire("TRADE_CLOSED") gain(100) tradeWith = {} end
+local function trade() tradeWith = { "Some", "Stranger" } tradeMoney = 100 fire("TRADE_SHOW") fire("TRADE_ACCEPT_UPDATE", 1, 1) fire("TRADE_CLOSED") gain(100) end
 for kind, act in pairs({ q = quest, v = vendor, l = loot, a = auction, c = cod }) do
 	expectTax(kind, 100, 10, act, kind .. " taxed")
 	expectTax(("lqvac"):gsub(kind, "") .. "mt", 100, 0, act, kind .. " not taxed but earned")
 end
-for kind, act in pairs({ m = mail, t = trade, g = guildMail }) do
+for kind, act in pairs({ m = mail, t = trade, g = guildMail, r = guildTrade }) do
 	expectTax(kind, 100, 10, act, kind .. " taxed")
 	expectTax("lqvac", 0, 0, act, kind .. " not taxed is a transfer")
 end
 expectTax("g", 0, 0, mail, "outside mail is separate")
 expectTax("m", 0, 0, guildMail, "guild mail is separate")
+expectTax("t", 0, 0, guildTrade, "trades with guild members are separate")
+expectTax("r", 0, 0, trade, "from others too")
 sender[9] = "Stranger"
 expectTax("g", 0, 0, mail, "outside mail with a sender")
-expectTax("lqvacgmt", 0, 0, outbid, "auction refunds never")
+expectTax("lqvacgmrt", 0, 0, outbid, "auction refunds never")
 expectTax("lqvacgmt", 0, 0, function() hooks.WithdrawGuildBankMoney(100) gain(100) end, "bank never")
 expectTax("", 0, 0, function() hooks.BuybackItem(1) gain(-150) end, "buyback")
 expectTax("lv", 100, 10, loot, "buyback credit isn't spent on loot")
@@ -1152,4 +1164,64 @@ assert(jo.sent == 6418 and ns.Pending(jo) == 0, "and counted once: " .. jo.sent)
 hooks.DepositGuildBankMoney(1000)
 money = money - 1000 fire("PLAYER_MONEY")
 assert(jo.sent == 7418 and ns.Pending(jo) == 1000, "the usual order still works")
+
+-- playing without the addon
+newcomer()
+delayed = nil
+leader, myRank = false, 3
+roster = { { "Boss-Man", 0 }, { "Jo-Smith", 3 }, { "Lo-Ak", 3 } }
+StoolTrackerDB.played = nil
+local function login(seconds, later)
+	played = seconds
+	fire("PLAYER_LOGIN")
+	assert(chatShown, "the chat shows /played again")
+	now = now + later
+	played = played + later
+	fire("PLAYER_LOGOUT")
+end
+login(1000, 600)
+local function off() return mine().off or 0 end
+assert(off() == 0 and StoolTrackerDB.played["Jo Smith"] == 1600, "the first login only starts counting")
+login(1600 + 30, 600)
+assert(off() == 0, "a few seconds don't count")
+wipe(msgs)
+login(2230 + 1800, 100)
+assert(off() == 1800 and mine().offTimes == 1, "half an hour without it")
+local u = table.concat(msgs, "|"):match("U:[^|]+")
+assert(u == ("U:%s:1800:1"):format(StoolTrackerDB.install), tostring(u))
+fire("TIME_PLAYED_MSG", played + 5000, 1)
+assert(off() == 1800, "only at login: typing /played later changes nothing")
+-- the guild master hears about it
+leader = true
+now = now + 100
+local before = #printed
+delayed = {}
+receive("T:bb:1000:100:0:0", "Lo-Ak") receive("U:bb:60:1", "Lo-Ak")
+assert(#printed == before and #delayed == 0, "the first look only marks where to start")
+now = now + 31
+receive("T:bb:1500:150:30000:0", "Lo-Ak") receive("U:bb:1260:2", "Lo-Ak")
+assert(#delayed == 1)
+delayed[1]()
+assert(#printed == before + 1 and printed[#printed]:find("Lo Ak: played 20 min without it, 3") and printed[#printed]:find("track"), printed[#printed])
+receive("U:bb:1260:2", "Lo-Ak")
+assert(#delayed == 1, "only when it grows")
+leader, myRank = false, 3
+receive("U:bb:2000:3", "Lo-Ak")
+assert(#delayed == 1 and not ns.SeesNotices(guild), "not plain members")
+now = now + 10
+myRank = 1
+receive("U:bb:9999:9", "Lo-Ak")
+assert(#delayed == 2 and ns.SeesNotices(guild), "the ranks that confirm payments do")
+myRank = 3
+assert(select(2, ns.Unseen(guild.members["Lo Ak"])) == 9999)
+-- passed on to someone new
+delayed = nil
+now = now + 10000
+roster = { { "Boss-Man", 0 }, { "Jo-Smith", 3 }, { "Lo-Ak", 3 }, { "New-Guy", 3 } }
+receive("J:", "New-Guy")
+local out = drainAll()
+assert(out:find("Y:Lo Ak:bb;T:[^|]*;U:9999:9"), out)
+guild.members["Lo Ak"] = nil
+for text in out:gmatch("[^|]+") do receive(text, "Boss-Man") end
+assert(select(2, ns.Unseen(guild.members["Lo Ak"])) == 9999)
 io.write("ok", string.char(10))

@@ -48,11 +48,14 @@ local function CreateRow(parent)
 	end)
 	row.approve = approve
 	row:SetScript("OnEnter", function(self)
-		if not self.untracked and not self.oldVersion then return end
+		if not self.untracked and not self.off and not self.oldVersion then return end
 		GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
 		GameTooltip:SetText(self.name)
 		if self.untracked then
 			GameTooltip:AddLine("Untracked gold: gained " .. self.untracked .. " while Stool Tracker was not running. Not taxed: it may include mail or trades.", 1, 1, 1, true)
+		end
+		if self.off then
+			GameTooltip:AddLine(self.off, 1, 0.5, 0.5, true)
 		end
 		if self.oldVersion then
 			local which = self.oldVersion == "older" and "an older version" or "version " .. self.oldVersion
@@ -105,7 +108,7 @@ StaticPopupDialogs.STOOLTRACKER_CORRECT = {
 }
 
 local function CreateDetails(panel)
-	local details = CreateDialog(panel, 380, 250)
+	local details = CreateDialog(panel, 380, 272)
 	local correct = CreateFrame("Button", nil, details, "UIPanelButtonTemplate")
 	correct:SetSize(130, 22)
 	correct:SetPoint("BOTTOMRIGHT", -16, 14)
@@ -236,7 +239,7 @@ end
 
 -- Guild master's tax menu
 local function CreateMenu(panel)
-	local menu = CreateDialog(panel, 500, 345)
+	local menu = CreateDialog(panel, 500, 370)
 	menu.title:SetText("Guild Tax Settings")
 
 	local function CreateInput(label, y, letters)
@@ -288,7 +291,7 @@ local function CreateMenu(panel)
 	end
 
 	local status = menu:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
-	status:SetPoint("TOPLEFT", 24, -277)
+	status:SetPoint("TOPLEFT", 24, -300)
 	status:SetWidth(240)
 	status:SetJustifyH("LEFT")
 
@@ -505,13 +508,18 @@ local function Build()
 				if StoolTrackerDB.hideAlts and entry.group and #entry.group > 1 then name = ("%s (+%d)"):format(name, #entry.group - 1) end
 				local member = ns.Guild().members[entry.name]
 				row.oldVersion = member and ns.OldVersion(entry.name, member)
-				if entry.untracked > 0 then
+				local sees = ns.SeesNotices(ns.Guild()) -- the guild master and the ranks that confirm payments
+				local untracked = (sees or StoolTrackerDB.money[entry.name]) and entry.untracked or 0 -- and each player their own
+				local _, off, times = ns.Unseen(sees and member or {})
+				row.off = off > 0 and ("Played %d min without Stool Tracker, %d %s. The addon was off, or the game closed without logging out.")
+					:format(math.ceil(off / 60), times, times == 1 and "time" or "times") or nil
+				if untracked > 0 or row.off then
 					name = RED_FONT_COLOR:WrapTextInColorCode(name)
 				elseif row.oldVersion then
 					name = GRAY_FONT_COLOR:WrapTextInColorCode(name) -- out of date
 				end
 				row[1]:SetText(name)
-				row.untracked = entry.untracked > 0 and GetMoneyString(entry.untracked, true) or nil
+				row.untracked = untracked > 0 and GetMoneyString(untracked, true) or nil
 				row[2]:SetText(GetMoneyString(entry.earned, true))
 				local group = entry.group
 				row[3]:SetText(GetMoneyString(group and StoolTrackerDB.hideAlts and group.tax or entry.tax, true))

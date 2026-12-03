@@ -14,9 +14,10 @@ local HISTORY_ANSWERS = 3 -- ask for the history at each login until this many a
 local HISTORY_MONTHS = 3 -- sent to someone new, besides all-time totals
 local HISTORY_RETRY = 120 -- seconds without a history message before asking again, longer than ANSWER_SECONDS
 local MAX_COPPER = 1e12
+local OFF_SECONDS = 120 -- played time unaccounted for before it counts as played without the addon
 local EXPECT_SECONDS = 5 -- how long after a mail/quest/trade/bank take its gold can still arrive
 local DEFAULT_KINDS = "lqvac"
-local TRANSFERS = "gmt" -- from other players: only counted as earned when taxed
+local TRANSFERS = "gmrt" -- from other players: only counted as earned when taxed
 local NEVER = "x" -- refunds and bank withdrawals
 
 ns.MAX_BRACKETS = 5
@@ -29,7 +30,8 @@ ns.KINDS = { -- letter saved and sent, label
 	{ "c", "COD payments" },
 	{ "g", "Mail from guild members" },
 	{ "m", "Mail from non-guild members" },
-	{ "t", "Trades" },
+	{ "r", "Trades with guild members" },
+	{ "t", "Trades with non-guild members" }, -- before 0.6: all trades
 }
 
 ns.Refresh = function() end -- replaced by UI.lua, redraws soon
@@ -61,7 +63,7 @@ end
 -- A member's totals are kept per install (a random id for each saved data file) and merged by
 -- maximum, so a wiped or edited file can only add to what others already know, never lower it.
 --   installs[id] = { earned, tax, untracked, kinds, months = { [month] = { earned, tax, kinds } } }
---   kinds = { [letter from ns.KINDS] = earned }   payments[id] = copper confirmed
+--   kinds = { [letter from ns.KINDS] = earned }   off, offTimes = seconds and times played without the addon   payments[id] = copper confirmed
 local function Member(guild, key)
 	local member = guild.members[key]
 	if not member or not member.installs then
@@ -334,7 +336,7 @@ end
 local lastMoney
 local expected, expectExpires = {}, 0
 local merchantUntil = 0
-local tradeIn = 0
+local tradeIn, tradeKind = 0, "t"
 local pendingDeposit, paidBefore -- a deposit on its way, and what we had paid then
 local pendingBuyback -- shortcut: one at a time, queue them if buybacks faster than the server answers get missed
 local dirty, settingsDirty, altsDirty = false, false, false
@@ -426,7 +428,7 @@ local function OnMoney()
 		entry.amount = entry.amount - take(entry.kind, entry.amount)
 		if entry.amount == 0 then table.remove(expected, 1) end
 	end
-	tradeIn = tradeIn - take("t", tradeIn)
+	tradeIn = tradeIn - take(tradeKind, tradeIn)
 	-- shortcut: any other gold at a vendor counts as a sale, match item prices if party loot there matters
 	take(GetTime() < merchantUntil and "v" or "l", delta)
 	ns.Refresh()
@@ -705,8 +707,8 @@ local function AccountHash(guild, name, id)
 		local member = guild.members[key]
 		local install = member and member.installs and member.installs[id]
 		local entry = install and install.months and install.months[month]
-		names[i] = install and ("%s:%.0f:%.0f:%.0f:%.0f:%.0f"):format(key, install.earned, math.floor(install.tax),
-			install.untracked, member.sent or 0, entry and entry.earned or 0) or key
+		names[i] = install and ("%s:%.0f:%.0f:%.0f:%.0f:%.0f:%.0f"):format(key, install.earned, math.floor(install.tax),
+			install.untracked, member.sent or 0, entry and entry.earned or 0, install.off or 0) or key
 	end
 	return Hash(name, 3) .. Hash(id .. table.concat(names, ";"), 3)
 end
@@ -814,6 +816,11 @@ local function TotalsText(id, install, sent)
 	return ("T:%s:%.0f:%.0f:%.0f:%.0f"):format(id, install.earned, math.floor(install.tax), install.untracked, sent or 0)
 end
 
+-- Time played without the addon (U).
+local function OffText(id, install)
+	return ("U:%s:%.0f:%.0f"):format(id, install.off, install.offTimes or 1)
+end
+
 local function MonthText(id, month, entry) -- month 0 is all time
 	local kinds = ""
 	for kind, amount in pairs(entry.kinds or {}) do kinds = kinds .. ("%s%.0f"):format(kind, amount) end
@@ -875,7 +882,7 @@ local function QueuePacked(name, member, fromMonth)
 		local start = ("Y:%s:%s"):format(name, id)
 		local text = start
 		for _, record in ipairs(records) do
-			record = record:gsub("^([TM]):%x+:", "%1:")
+			record = record:gsub("^([TMU]):%x+:", "%1:")
 			if #text + #record > 254 then
 				Queue(text)
 				text = start
@@ -887,6 +894,7 @@ local function QueuePacked(name, member, fromMonth)
 	for id, install in pairs(member.installs or {}) do
 		if not install.relayed then -- only what we know first hand
 			local records = { TotalsText(id, install, member.sent), MonthText(id, 0, install) }
+			if install.off then records[#records + 1] = OffText(id, install) end
 			for month, entry in pairs(install.months or {}) do
 				if month >= fromMonth then records[#records + 1] = MonthText(id, month, entry) end
 			end
@@ -1044,6 +1052,7 @@ function Broadcast()
 		for n, entry in pairs({ [0] = mine, [now] = months[now], [now - 1] = altsDirty and months[now - 1] or nil }) do -- 0 is all time
 			sent = sent and Send(MonthText(id, n, entry))
 		end
+		sent = sent and (not mine.off or Send(OffText(id, mine)))
 		if sent and Send(TotalsText(id, mine, me.sent)) then
 			dirty = false
 		end
@@ -1322,11 +1331,60 @@ local function ApplyPendingSettings()
 	for _, shared in ipairs(ready) do shared[1](guild, unpack(shared, 2)) end
 end
 
+-- Untracked gold and time played without the addon, over all of a member's installs.
+function ns.Unseen(member)
+	local untracked, off, times = 0, 0, 0
+	for _, install in pairs(member.installs or {}) do
+		untracked, off, times = untracked + install.untracked, off + (install.off or 0), times + (install.offTimes or 0)
+	end
+	return untracked, off, times
+end
+
+local notices, noticeDue = {}, 0 -- names the guild master hasn't been told about yet, and when they will be
+
+-- Whether we see when members play without the addon: the guild master and the ranks that confirm payments.
+function ns.SeesNotices(guild)
+	return ns.Confirms(guild, MyRank())
+end
+
+-- Tells them when a member's untracked gold or time without the addon grew.
+local function Notice(guild, key)
+	if not ns.SeesNotices(guild) or key == MyKey() then return end
+	local member = guild.members[key]
+	local untracked, off = ns.Unseen(member)
+	local told = member.told
+	member.told = { untracked = untracked, off = off }
+	member.toldSince = member.toldSince or GetTime()
+	if not told or GetTime() < member.toldSince + 30 then return end -- the first look, with the messages right after it, only marks where to start
+	if untracked <= told.untracked and off <= told.off then return end
+	if GetTime() >= noticeDue then
+		noticeDue = GetTime() + 6
+		C_Timer.After(6, function() -- once, after the messages of a login
+			local lines = {}
+			for name, change in pairs(notices) do
+				local parts = {}
+				if change.off > 0 then parts[#parts + 1] = ("played %d min without it"):format(math.ceil(change.off / 60)) end
+				if change.untracked > 0 then parts[#parts + 1] = GetMoneyString(change.untracked, true) .. " gold it couldn't track" end
+				lines[#lines + 1] = name .. ": " .. table.concat(parts, ", ")
+			end
+			wipe(notices)
+			if not lines[1] then return end
+			table.sort(lines)
+			print("|cffffd100Stool Tracker:|r " .. table.concat(lines, "; ") .. ". The addon was off, or the game closed without logging out.")
+		end)
+	end
+	local change = notices[key] or { untracked = 0, off = 0 }
+	change.untracked = change.untracked + math.max(0, untracked - told.untracked)
+	change.off = change.off + math.max(0, off - told.off)
+	notices[key] = change
+end
+
 local function Merge(guild, key, id, earned, tax, untracked)
 	local install = Install(Member(guild, key), id)
 	install.earned = math.max(install.earned, math.min(tonumber(earned), MAX_COPPER))
 	install.tax = math.max(install.tax, math.min(tonumber(tax), MAX_COPPER))
 	install.untracked = math.max(install.untracked, math.min(tonumber(untracked), MAX_COPPER))
+	Notice(guild, key)
 	ns.Refresh()
 end
 
@@ -1350,6 +1408,18 @@ local function Record(guild, key, text, passedOn, relayed)
 			sent = math.min(tonumber(sent), MAX_COPPER)
 			member.sent = passedOn and math.max(member.sent or 0, sent) or sent
 			Merge(guild, key, id, earned, tax, untracked)
+		end
+		return true
+	end
+	local off, times
+	id, off, times = text:match("^U:(%x+):(%d+):(%d+)$")
+	if id then
+		local _, install = Target(id)
+		if install then
+			install.off = math.max(install.off or 0, math.min(tonumber(off), MAX_COPPER))
+			install.offTimes = math.max(install.offTimes or 0, math.min(tonumber(times), MAX_COPPER))
+			Notice(guild, key)
+			ns.Refresh()
 		end
 		return true
 	end
@@ -1537,7 +1607,7 @@ local function OnMessage(prefix, text, channel, sender)
 		local linked = them and them.alts and them.alts[key] and guild.members[key] and guild.members[key].alts and guild.members[key].alts[about]
 		local relayed = not linked and key ~= GuildMasterKey()
 		for part in record:gmatch(packedId and "[^;]+" or ".+") do
-			if packedId then part = part:gsub("^([TM]):", "%1:" .. packedId .. ":") end
+			if packedId then part = part:gsub("^([TMU]):", "%1:" .. packedId .. ":") end
 			Record(guild, about, part, true, relayed)
 		end
 		return
@@ -1564,6 +1634,8 @@ local function OnMessage(prefix, text, channel, sender)
 end
 
 ---------- Events ----------
+
+local AskPlayed -- below
 
 local handlers = {
 	PLAYER_LOGIN = function()
@@ -1595,6 +1667,7 @@ local handlers = {
 			end
 			if guild then Ask(guild) elseif IsInGuild() then Send("?") end
 			if guild and Answers(guild) < HISTORY_ANSWERS then AskHistory(guild) end
+			AskPlayed()
 			Broadcast() -- also adds this character's row
 			ns.Refresh()
 		end)
@@ -1632,15 +1705,65 @@ local handlers = {
 		pendingBuyback = nil
 		merchantUntil = GetTime() + 1 -- the last sale can still be on its way
 	end,
-	TRADE_SHOW = function() tradeIn = 0 end,
+	TRADE_SHOW = function()
+		local first, surname = UnitName("NPC") -- the other player, "First Surname" in Forever
+		local name = first and (surname and surname ~= "" and first .. " " .. surname or first)
+		tradeIn, tradeKind = 0, name and IsGuildie(name) and "r" or "t"
+	end,
 	TRADE_ACCEPT_UPDATE = function()
 		tradeIn = math.max(0, GetTargetTradeMoney() - GetPlayerTradeMoney())
 	end,
 	TRADE_CLOSED = function()
-		Expect("t", tradeIn)
+		Expect(tradeKind, tradeIn)
 		tradeIn = 0
 	end,
 }
+
+---------- Played time: what passed between our last logout and this login was played without the addon ----------
+
+local playedAt, playedThen -- GetTime() and the played seconds the game last reported
+local hushed = {} -- chat windows that don't show our /played request
+
+local function Unhush()
+	for _, chat in ipairs(hushed) do chat:RegisterEvent("TIME_PLAYED_MSG") end
+	wipe(hushed)
+end
+
+function AskPlayed()
+	playedAt = nil -- a new session
+	for i = 1, NUM_CHAT_WINDOWS or 0 do
+		local chat = _G["ChatFrame" .. i]
+		if chat and chat:IsEventRegistered("TIME_PLAYED_MSG") then
+			chat:UnregisterEvent("TIME_PLAYED_MSG")
+			hushed[#hushed + 1] = chat
+		end
+	end
+	RequestTimePlayed()
+	C_Timer.After(10, Unhush) -- in case no answer comes
+end
+
+handlers.TIME_PLAYED_MSG = function(total)
+	Unhush()
+	if not StoolTrackerDB or not total then return end
+	StoolTrackerDB.played = StoolTrackerDB.played or {}
+	local last = StoolTrackerDB.played[MyKey()]
+	local guild = ns.Guild()
+	if not playedAt and last and total - last > OFF_SECONDS and guild then
+		local me = Member(guild, MyKey())
+		local mine = Install(me, StoolTrackerDB.install)
+		mine.off, mine.offTimes = (mine.off or 0) + total - last, (mine.offTimes or 0) + 1
+		dirty = true
+		Broadcast()
+		ns.Refresh()
+	end
+	playedAt, playedThen = GetTime(), total
+end
+
+handlers.PLAYER_LOGOUT = function() -- also on /reload, which is how the addon gets turned off
+	if not playedAt or not StoolTrackerDB then return end
+	StoolTrackerDB.played = StoolTrackerDB.played or {}
+	StoolTrackerDB.played[MyKey()] = playedThen + GetTime() - playedAt
+end
 
 local frame = CreateFrame("Frame")
 for event in pairs(handlers) do frame:RegisterEvent(event) end
