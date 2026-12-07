@@ -292,14 +292,14 @@ openBank()
 assert(queries == 1)
 fire("GUILDBANKLOG_UPDATE")
 assert(owed("Al Bee") == 60, "deposits from before the first visit don't count")
-bankLog = { { "deposit", "Zed-Old", 9, 2 }, { "withdraw", "Al-Bee", 500, 1 }, { "deposit", "Al-Bee", 40, 0 } }
+bankLog = { { "deposit", "Zed-Old", 9, 2 }, { "withdraw", "Zed-Old", 500, 1 }, { "deposit", "Al-Bee", 40, 0 } }
 fire("GUILDBANKLOG_UPDATE")
-assert(owed("Al Bee") == 20, "a new deposit counts, a withdrawal doesn't")
+assert(owed("Al Bee") == 20, "a new deposit counts, someone else's withdrawal doesn't")
 assert(ns.Pending(guild.members["Al Bee"]) == 0, "and is no longer pending")
 assert(msgs[#msgs]:find("^[EP]:Al Bee:"), "and is announced")
 fire("GUILDBANKLOG_UPDATE")
 assert(owed("Al Bee") == 20, "only once")
-bankLog = { { "deposit", "Al Bee", 5, 0 }, { "deposit", "Al-Bee", 40, 1 }, { "withdraw", "Al-Bee", 500, 2 } }
+bankLog = { { "deposit", "Al Bee", 5, 0 }, { "deposit", "Al-Bee", 40, 1 }, { "withdraw", "Zed-Old", 500, 2 } }
 fire("GUILDBANKLOG_UPDATE")
 assert(owed("Al Bee") == 15, "newest-first logs work, and old entries may scroll off")
 bankLog = { { "deposit", nil, 5, 0 } }
@@ -307,7 +307,7 @@ fire("GUILDBANKLOG_UPDATE")
 assert(owed("Al Bee") == 15, "waits for names to load")
 bankLog = {}
 fire("GUILDBANKLOG_UPDATE")
-bankLog = { { "withdraw", "Al-Bee", 500, 2 }, { "deposit", "Al-Bee", 40, 1 }, { "deposit", "Al Bee", 5, 0 } }
+bankLog = { { "withdraw", "Zed-Old", 500, 2 }, { "deposit", "Al-Bee", 40, 1 }, { "deposit", "Al Bee", 5, 0 } }
 fire("GUILDBANKLOG_UPDATE")
 assert(owed("Al Bee") == 15, "an unloaded log doesn't reset what was seen")
 bankLog[4] = { "deposit", "Al-Bee", 100, 0 }
@@ -378,7 +378,7 @@ assert(queries == 1, "officers read the log too")
 bankLog[2], bankLog[3] = { "deposit", "Cy-Dee", 20, 0 }, { "deposit", "Jo-Smith", 20, 0 }
 local mine = select(3, totals("Jo Smith"))
 fire("GUILDBANKLOG_UPDATE")
-assert(owed("Cy Dee") == 170 and select(3, totals("Jo Smith")) == mine + 20)
+assert(owed("Cy Dee") == 190 and select(3, totals("Jo Smith")) == mine, "our reads never add to what others confirmed")
 receive("P:Cy Dee:ba:330", "Off-Icer")
 assert(owed("Cy Dee") == 170, "two readers of the same deposit count it once")
 receive("P:Cy Dee:ba:360", "Off-Icer") -- read a deposit of 30 before we did
@@ -1224,4 +1224,146 @@ assert(out:find("Y:Lo Ak:bb;T:[^|]*;U:9999:9"), out)
 guild.members["Lo Ak"] = nil
 for text in out:gmatch("[^|]+") do receive(text, "Boss-Man") end
 assert(select(2, ns.Unseen(guild.members["Lo Ak"])) == 9999)
+
+-- several readers: another officer confirms a deposit before we read it, many times over
+newcomer()
+delayed = nil
+leader, myRank = true, 0
+roster = { { "Jo-Smith", 0 }, { "Off-Icer", 1 }, { "Pay-Er", 3 } }
+assert(ns.SaveSettings("10", "lqvac", "1") == nil)
+receive("T:cc:100000:10000:0:0", "Pay-Er")
+local payer = guild.members["Pay Er"]
+openBank()
+bankLog = { { "deposit", "Al-Bee", 5, 0 } }
+fire("GUILDBANKLOG_UPDATE")
+for _, amount in ipairs({ 2543, 20505, 7763 }) do
+	payer.sent = (payer.sent or 0) + amount
+	bankLog[#bankLog + 1] = { "deposit", "Pay-Er", amount, 0 }
+	receive(("P:Pay Er:ba:%d"):format(payer.sent), "Off-Icer") -- the officer read it first
+	fire("GUILDBANKLOG_UPDATE")
+	fire("GUILDBANKLOG_UPDATE")
+end
+assert(payer.payments.ba == 30811, "each deposit once: " .. payer.payments.ba)
+-- totals that an older version counted three times are put right from the log
+payer.payments.ba = 3 * 30811
+bankLog[#bankLog + 1] = { "withdraw", "Off-Icer", 10, 0 }
+fire("GUILDBANKLOG_UPDATE")
+local problem, count = ns.Recount()
+assert(not problem and count == 1 and payer.payments.ba == 30811, tostring(problem))
+assert(not ns.Recount() and select(2, ns.Recount()) == 0, "nothing left to fix")
+local full = {}
+for i = 1, 25 do full[i] = { "deposit", "Pay-Er", i, 0 } end
+bankLog = full
+fire("GUILDBANKLOG_UPDATE")
+assert(ns.Recount():find("full"), "not when older deposits may be missing")
+leader = false
+assert(ns.Recount():find("guild master"))
+-- reads by older versions: counting goes on from where they left off
+guild.bankLog = { "deposit:Pay-Er:5" }
+bankLog = { { "deposit", "Pay-Er", 5, 1 }, { "deposit", "Pay-Er", 700, 0 } }
+payer.corrected, payer.logPaid, payer.logOffset, payer.base, payer.payments.ba, payer.sent = nil, nil, nil, 40000, 40000, 40000
+myRank = 1
+fire("GUILDBANKLOG_UPDATE")
+assert(payer.payments.ba == 40700 and payer.logPaid == 40700 and not payer.base, tostring(payer.payments.ba))
+
+-- clearing balances
+newcomer()
+delayed = nil
+leader, myRank = true, 0
+roster = { { "Jo-Smith", 0 }, { "Ow-Er", 3 }, { "Cred-It", 3 }, { "Cred-Alt", 3 }, { "Ev-En", 3 } }
+assert(ns.SaveSettings("10", "lqvac", "1") == nil)
+local function row(tax, paid, sent, alts)
+	return { installs = { ["e" .. tax] = { earned = tax * 10, tax = tax, untracked = 0 } }, payments = { ba = paid }, sent = sent, alts = alts }
+end
+guild.members["Ow Er"] = row(500, 100, 100)
+guild.members["Cred It"] = row(300, 0, 0, { ["Cred Alt"] = true }) -- the main: alphabetical at equal rank and level
+guild.members["Cred Alt"] = row(1, 900, 900, { ["Cred It"] = true })
+roster[3], roster[4] = { "Cred-It", 3, 60 }, { "Cred-Alt", 3, 10 }
+guild.members["Ev En"] = row(70, 70, 70)
+local function owedBy(name)
+	for _, group in ipairs(ns.Groups(guild)) do
+		for _, entry in ipairs(group) do if entry.name == name then return group.owed end end
+	end
+end
+assert(owedBy("Ow Er") == 400 and owedBy("Cred It") == -599 and owedBy("Ev En") == 0)
+leader = false
+assert(ns.ClearBalances():find("guild master"))
+leader = true
+wipe(msgs)
+local problem, count = ns.ClearBalances()
+assert(not problem and count == 2, tostring(problem))
+assert(owedBy("Ow Er") == 0 and owedBy("Cred It") == 0 and owedBy("Ev En") == 0, "all zero")
+assert(guild.members["Cred Alt"].payments.ba == 0 and guild.members["Cred It"].payments.ba == 301, "a credit paid by an alt")
+assert(guild.members["Ev En"].payments.ba == 70 and not guild.members["Ev En"].corrected, "nothing to do for an even account")
+assert(select(2, ns.ClearBalances()) == 0, "once")
+local cleared = 0
+for _, text in ipairs(msgs) do if text:find("^C:") then cleared = cleared + 1 end end
+assert(cleared == 3, "announced to everyone: " .. cleared)
+
+-- withdrawing and depositing the same gold again doesn't build credit
+newcomer()
+delayed = nil
+leader, myRank = true, 0
+roster = { { "Jo-Smith", 0 }, { "Off-Icer", 1 }, { "Loo-Per", 3 }, { "Bank-Er", 1 } }
+assert(ns.SaveSettings("10", "lqvac", "1") == nil)
+receive("T:dd:10000:1000:0:0", "Loo-Per")
+receive("T:de:10000:1000:0:0", "Bank-Er")
+local looper, banker = guild.members["Loo Per"], guild.members["Bank Er"]
+local function paidOf(name) return select(3, totals(name)) end
+openBank()
+bankLog = { { "deposit", "Al-Bee", 5, 0 } }
+fire("GUILDBANKLOG_UPDATE")
+local function logged(kind, name, amount)
+	bankLog[#bankLog + 1] = { kind, name, amount, 0 }
+	fire("GUILDBANKLOG_UPDATE")
+end
+for _ = 1, 3 do
+	looper.sent = (looper.sent or 0) + 1000
+	logged("deposit", "Loo-Per", 1000)
+	logged("withdraw", "Loo-Per", 1000)
+end
+logged("deposit", "Loo-Per", 1000)
+assert(paidOf("Loo Per") == 1000 and owed("Loo Per") == 0, "the same gold counts once: " .. paidOf("Loo Per"))
+assert(ns.Pending(looper) == 0, "a withdrawal never shows as a deposit waiting for approval")
+logged("withdraw", "Loo-Per", 400)
+assert(paidOf("Loo Per") == 600 and owed("Loo Per") == 400, "taking tax back out owes it again")
+-- an officer takes guild gold out for the guild, then pays their tax
+logged("withdraw", "Bank-Er", 50000)
+logged("deposit", "Bank-Er", 1000)
+assert(paidOf("Bank Er") == -49000 and owed("Bank Er") == 50000, "every withdrawal counts, below zero too: " .. paidOf("Bank Er"))
+-- other officers hear it
+wipe(msgs)
+receive("?", "Off-Icer") tick()
+local sent = table.concat(msgs, "|")
+assert(sent:find("D:[^|]*Loo Per=" .. looper.withdrawn), sent)
+leader, myRank = false, 1
+looper.withdrawn = nil
+receive("D:Loo Per=3400", "Thief-Guy")
+assert(not looper.withdrawn, "only from those who confirm")
+receive("D:Loo Per=3400", "Off-Icer")
+assert(looper.withdrawn == 3400 and paidOf("Loo Per") == 600)
+receive("D:Loo Per=10", "Off-Icer")
+assert(looper.withdrawn == 3400, "and only grows")
+-- the guild master's recount follows the log in order
+leader, myRank = true, 0
+looper.withdrawn = 0
+local problem, count = ns.Recount()
+assert(not problem and paidOf("Loo Per") == 600 and paidOf("Bank Er") == -49000, tostring(problem) .. " " .. paidOf("Loo Per"))
+assert(not looper.withdrawn and looper.payments.ba == 600, "a correction sets the total, withdrawals included")
+logged("withdraw", "Loo-Per", 100)
+assert(paidOf("Loo Per") == 500, "and later withdrawals count from there: " .. paidOf("Loo Per"))
+
+-- a negative total survives a correction and keeps counting from there
+banker.withdrawn = 0
+assert(not ns.Recount() and paidOf("Bank Er") == -49000 and banker.payments.ba == 0 and banker.withdrawn == 49000)
+local negative
+for _, text in ipairs(msgs) do negative = text:match("^C:Bank Er:%-49000:.+") or negative end
+assert(negative, "sent as a negative correction")
+logged("deposit", "Bank-Er", 2000)
+logged("withdraw", "Bank-Er", 500)
+assert(paidOf("Bank Er") == -47500, paidOf("Bank Er"))
+leader, myRank = false, 1
+banker.corrected, banker.payments, banker.withdrawn = nil, { ba = 70000 }, nil
+receive(negative, "Thief-Guy")
+assert(paidOf("Bank Er") == -49000, "other addons take it too")
 io.write("ok", string.char(10))

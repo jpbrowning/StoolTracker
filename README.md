@@ -8,10 +8,12 @@
 
 ## Features
 
-- **Tracks earnings automatically:** loot, quest rewards, vendor and auction sales, COD payments, mail and trades. The guild master chooses which of these are taxed.
+- **Tracks earnings automatically:** loot, quest rewards, vendor and auction sales, COD payments, mail and trades. The guild master chooses which of these are taxed, with mail and trades split into guild members and everyone else.
 - **Flat tax rate or monthly tax brackets,** set by the guild master and shared with the whole guild.
-- **Pay in the guild bank:** opening the guild bank offers to deposit what you owe. Extra counts as credit.
+- **Pay in the guild bank:** opening the guild bank offers to deposit what you owe. Extra counts as credit, and withdrawals count against what you've paid.
 - **Confirmed payments:** officers and ranks the guild master picks confirm deposits by reading the guild bank's money log.
+- **Guild master tools:** correct a member's payment, recount everyone's payments from the money log, or clear every balance to zero, all signed so other members' addons accept them.
+- **Playing with the addon off:** the guild master and confirming ranks are told when a member played with the addon off, or gained gold it couldn't track.
 - **Mains and alts:** characters on the same account share one tax bill, with each character's own earnings and tax shown.
 - **Monthly history and overdue tax,** in Pacific time, with a breakdown of where each member's gold came from.
 - **Works without the guild master online:** tax settings are signed by the guild master, so any member can pass them on and nobody can fake them. A recovery code restores the guild master's key after a reinstall.

@@ -14,6 +14,7 @@ local HISTORY_ANSWERS = 3 -- ask for the history at each login until this many a
 local HISTORY_MONTHS = 3 -- sent to someone new, besides all-time totals
 local HISTORY_RETRY = 120 -- seconds without a history message before asking again, longer than ANSWER_SECONDS
 local MAX_COPPER = 1e12
+local BANK_LOG_SIZE = 25 -- money log entries the game keeps
 local OFF_SECONDS = 120 -- played time unaccounted for before it counts as played without the addon
 local EXPECT_SECONDS = 5 -- how long after a mail/quest/trade/bank take its gold can still arrive
 local DEFAULT_KINDS = "lqvac"
@@ -63,7 +64,7 @@ end
 -- A member's totals are kept per install (a random id for each saved data file) and merged by
 -- maximum, so a wiped or edited file can only add to what others already know, never lower it.
 --   installs[id] = { earned, tax, untracked, kinds, months = { [month] = { earned, tax, kinds } } }
---   kinds = { [letter from ns.KINDS] = earned }   off, offTimes = seconds and times played without the addon   payments[id] = copper confirmed
+--   kinds = { [letter from ns.KINDS] = earned }   off, offTimes = seconds and times played without the addon   payments[id] = copper confirmed deposited, withdrawn = confirmed taken back
 local function Member(guild, key)
 	local member = guild.members[key]
 	if not member or not member.installs then
@@ -190,15 +191,22 @@ function ns.Totals(member)
 		earned, tax, untracked = earned + install.earned, tax + install.tax, untracked + install.untracked
 	end
 	for _, amount in pairs(member.payments) do paid = paid + amount end
-	return earned, math.floor(tax), paid, untracked
+	return earned, math.floor(tax), paid - (member.withdrawn or 0), untracked
+end
+
+-- Confirmed deposits alone, before withdrawals.
+local function Deposits(member)
+	local total = 0
+	for _, amount in pairs(member.payments or {}) do total = total + amount end
+	return total
 end
 
 -- What the member says they deposited that isn't confirmed yet. Only a label: the
 -- member reports it themselves, so it never lowers the debt.
 function ns.Pending(member)
-	local _, _, paid = ns.Totals(member)
+	local paid = Deposits(member) -- a withdrawal isn't a deposit waiting to be confirmed
 	local fixed = member.corrected -- the guild master set what was paid when the member had reported fixed.sent
-	if fixed then return math.max(0, (member.sent or 0) - fixed.sent - (paid - fixed.total)) end
+	if fixed then return math.max(0, (member.sent or 0) - fixed.sent - (paid - math.max(0, fixed.total))) end
 	return math.max(0, (member.sent or 0) - paid)
 end
 
@@ -343,6 +351,7 @@ local dirty, settingsDirty, altsDirty = false, false, false
 local versionDirty, warned = false, false
 local ledger = {} -- names whose confirmed records we must send: true for all, "P" for payments only
 local Broadcast
+local SendWithdrawals -- below
 
 -- Gold about to arrive from a known source.
 local function Expect(kind, amount)
@@ -479,7 +488,7 @@ if DepositGuildBankMoney then
 	hooksecurefunc("DepositGuildBankMoney", function(amount)
 		local guild = ns.Guild()
 		local me = guild and guild.members[MyKey()]
-		pendingDeposit, paidBefore = amount, me and select(3, ns.Totals(me)) or 0
+		pendingDeposit, paidBefore = amount, me and Deposits(me) or 0
 	end)
 end
 
@@ -518,11 +527,9 @@ end
 
 ---------- Confirming payments: clients of the guild master and the ranks they chose read the bank's money log, the guild master can also approve by hand ----------
 
--- Confirmed payments only grow. base remembers the total as of our last log read, so that a deposit
--- someone else confirmed and we later find in the log counts once.
+-- Confirmed payments only grow, except by a correction from the guild master.
 local function SetPaid(member, total)
 	local paid = member.payments[BANK] or 0
-	member.base = member.base or paid
 	total = math.min(total, MAX_COPPER)
 	member.payments[BANK] = math.max(paid, total)
 end
@@ -600,69 +607,83 @@ local function Overlap(old, new)
 	return 0
 end
 
-local querySent = {} -- what members had reported when we asked for the log, so it has those deposits
 
 local function QueryLog()
 	local guild = ns.Guild()
 	if not guild or not ns.Confirms(guild, MyRank()) then return end
-	for name, member in pairs(guild.members) do querySent[name] = member.sent end
 	QueryGuildBankLog(MAX_GUILDBANK_TABS + 1)
 end
 
 -- shortcut: the server keeps only the latest log entries, deposits that scroll off between visits are missed
+-- What our own log reads prove a member paid: deposits we saw, counted once each by us, and never added to what
+-- others confirmed. Their counts can only raise ours, so several readers can't add up the same deposit.
+--   logPaid = deposits we counted, logOffset = logPaid when the guild master last corrected the member
+local function LogPaid(member)
+	local fixed = member.corrected
+	return (fixed and math.max(0, fixed.total) or 0) + (member.logPaid or 0) - (member.logOffset or 0)
+end
+
+-- Withdrawals count in full, also an officer's for the guild: paid can go below zero.
+local function LogTaken(member)
+	local fixed = member.corrected
+	return (fixed and math.max(0, -fixed.total) or 0) + (member.logTaken or 0) - (member.takenOffset or 0)
+end
+
+local function SetTaken(member, total)
+	member.withdrawn = math.max(member.withdrawn or 0, math.min(total, MAX_COPPER))
+	if member.withdrawn == 0 then member.withdrawn = nil end
+end
+
+local lastLog -- our last read, for a recount
+
 local function ConfirmDeposits()
 	local guild = ns.Guild()
 	local log = guild and ns.Confirms(guild, MyRank()) and ReadBankLog()
 	if not log then return end
 	local seen = guild.bankLog
 	if seen and #seen > 0 and #log == 0 then return end
-	local known = seen and Overlap(seen, log)
-	if seen then -- the first log read only marks where to start
-		if known == 0 and #seen > 0 then
-			print("Stool Tracker: the guild bank log has moved on since you last opened it, so some tax payments may be missing.")
-		end
-		local deposits = {}
-		for i = known + 1, #log do
-			local entry = log[i]
-			if entry.kind == "deposit" then
-				local key = Key(entry.name)
-				deposits[key] = (deposits[key] or 0) + entry.amount
-			end
-		end
-		for key, amount in pairs(deposits) do
-			local member = Member(guild, key)
-			local paid = member.payments[BANK] or 0
-			-- what was reported by the last read but confirmed after it won't be in the new entries
-			local base = math.max(member.base or paid, math.min(paid, member.sentBase or 0))
-			SetPaid(member, base + amount)
-			ledger[key] = true
+	lastLog = log
+	local function Counted(key) -- the member, with logPaid started where earlier versions' reads left it
+		local member = Member(guild, key)
+		member.logPaid = member.logPaid or member.base or 0
+		member.base, member.sentBase = nil, nil
+		return member
+	end
+	local known = seen and Overlap(seen, log) or #log -- the first read only marks where to start
+	if seen and known == 0 and #seen > 0 then
+		print("Stool Tracker: the guild bank log has moved on since you last opened it, so some tax payments may be missing.")
+	end
+	local changed = {}
+	for i = known + 1, #log do
+		local entry = log[i]
+		if entry.kind == "deposit" then
+			local member = Counted(Key(entry.name))
+			member.logPaid = member.logPaid + entry.amount
+			SetPaid(member, LogPaid(member))
+			changed[Key(entry.name)] = member
+		elseif entry.kind == "withdraw" and entry.name then
+			local member = Counted(Key(entry.name))
+			member.logTaken = (member.logTaken or 0) + entry.amount
+			SetTaken(member, LogTaken(member))
+			changed[Key(entry.name)] = member
 		end
 	end
-	-- deposits from before the first read still count when the member reported them
+	-- deposits from before our first read still count when the member reported them
 	local totals = {}
 	for _, entry in ipairs(log) do
-		if entry.kind == "deposit" then
-			local key = Key(entry.name)
-			totals[key] = (totals[key] or 0) + entry.amount
-		end
+		if entry.kind == "deposit" then totals[Key(entry.name)] = (totals[Key(entry.name)] or 0) + entry.amount end
 	end
 	for key, amount in pairs(totals) do
 		local member = guild.members[key]
-		local reported = math.min(amount, member and member.sent or 0)
-		if reported > 0 then
-			local paid = member.payments[BANK] or 0
-			SetPaid(member, reported)
-			member.base = math.max(member.base, reported)
-			if reported > paid then ledger[key] = true end
+		if member and member.installs and not member.corrected and (member.sent or 0) > 0 then
+			Counted(key)
+			member.logPaid = math.max(member.logPaid, math.min(amount, member.sent))
+			changed[key] = member
 		end
 	end
-	if not seen or #log > known then
-		for name, member in pairs(guild.members) do
-			if member.installs then
-				member.base = member.payments[BANK] or 0
-				member.sentBase = math.max(member.sentBase or 0, querySent[name] or 0)
-			end
-		end
+	for key, member in pairs(changed) do
+		SetPaid(member, LogPaid(member))
+		ledger[key] = true
 	end
 	guild.bankLog = {}
 	for i, entry in ipairs(log) do guild.bankLog[i] = entry.id end
@@ -722,8 +743,8 @@ local function PaymentHashes(guild)
 		return sum % BUCKETS + 1
 	end
 	for name, member in pairs(guild.members) do
-		local paid = member.payments and member.payments[BANK] or 0
-		if paid > 0 then table.insert(buckets[Bucket(name)], ("%s=%.0f"):format(name, paid)) end
+		local paid, taken = member.payments and member.payments[BANK] or 0, member.withdrawn or 0
+		if paid > 0 or taken > 0 then table.insert(buckets[Bucket(name)], ("%s=%.0f/%.0f"):format(name, paid, taken)) end
 	end
 	for i, bucket in ipairs(buckets) do
 		table.sort(bucket)
@@ -758,7 +779,7 @@ end
 local function QueuePayments(guild, hashes)
 	local ours, Bucket = PaymentHashes(guild)
 	for name, member in pairs(guild.members) do
-		if member.payments and member.payments[BANK] then
+		if member.payments and member.payments[BANK] or member.withdrawn then
 			local at = (Bucket(name) - 1) * HASH_LETTERS
 			if not hashes or hashes:sub(at + 1, at + HASH_LETTERS) ~= ours:sub(at + 1, at + HASH_LETTERS) then
 				ledger[name] = ledger[name] or "P"
@@ -796,6 +817,22 @@ local function SendPayments(guild, names)
 		if not packed and not Flush() then return end
 	end
 	Flush()
+end
+
+-- Announces names' confirmed withdrawals (D), several to a message, with the correction they follow.
+function SendWithdrawals(guild, names)
+	local text = ""
+	for _, name in ipairs(names) do
+		local member = guild.members[name]
+		local part = ("%s=%.0f"):format(name, member.withdrawn)
+		if member.corrected then part = part .. "@" .. member.corrected.serial end
+		if text ~= "" and #text + #part > 250 then
+			if not Send(text) then return false end
+			text = ""
+		end
+		text = (text == "" and "D:" or text .. ",") .. part
+	end
+	return text == "" or Send(text)
 end
 
 local function SendRecords(guild, key)
@@ -1070,6 +1107,11 @@ function Broadcast()
 			ledger[key] = nil
 		end
 	end
+	local takers = {}
+	for _, name in ipairs(payments) do
+		if guild.members[name] and guild.members[name].withdrawn then takers[#takers + 1] = name end
+	end
+	if not SendWithdrawals(guild, takers) then return Soon(RETRY_SECONDS) end
 	SendPayments(guild, payments)
 	if dirty or settingsDirty or altsDirty or next(ledger) then Soon(RETRY_SECONDS) end -- at the game's limit
 end
@@ -1113,8 +1155,9 @@ local function OnCorrection(guild, name, total, sent, serial, signature)
 	end
 	if not guild.key or not ns.Verify(ns.FromText(guild.key), CorrectionText(name, total, sent, serial), ns.FromText(signature)) then return end
 	member.corrected = { total = total, sent = sent, serial = serial, signature = signature }
-	member.payments = { [BANK] = total }
-	member.base, member.sentBase = total, nil -- the bank log only adds deposits after this
+	member.payments, member.withdrawn = { [BANK] = math.max(0, total) }, total < 0 and -total or nil
+	member.logOffset, member.takenOffset = member.logPaid or 0, member.logTaken or 0 -- the bank log only counts what comes after this
+	member.base, member.sentBase = nil, nil
 	if ledger[name] == "P" then ledger[name] = nil end
 	ns.Refresh()
 end
@@ -1190,7 +1233,7 @@ function ns.CorrectPayment(name, total)
 	if not guild.code then return "Use Recovery Code first, or save the tax once to make one." end
 	local member = guild.members[name]
 	if not member or not member.installs then return "No such member." end
-	total = math.max(0, math.min(math.floor(total), MAX_COPPER))
+	total = math.max(-MAX_COPPER, math.min(math.floor(total), MAX_COPPER))
 	local secret, public = ns.CodeKeys(guild.code)
 	local fixed = member.corrected
 	local serial = math.max(GetServerTime(), fixed and fixed.serial + 1 or 0)
@@ -1201,6 +1244,62 @@ function ns.CorrectPayment(name, total)
 	correctionsToSend[name] = true
 	Broadcast()
 	ns.Redraw()
+end
+
+-- The guild master sets everyone's paid total to their deposits in the guild bank's money log, when the log
+-- still holds every deposit. Returns a reason when it can't, or the number of members changed.
+-- The guild master sets every account's balance to zero: what it paid becomes its tax, through corrections on the
+-- main, and on alts when the main alone can't absorb a credit. Returns a reason when it can't, or the number of accounts.
+function ns.ClearBalances()
+	local guild = ns.Guild()
+	if not guild or not IsGuildLeader() then return "Only the guild master can clear balances." end
+	if not guild.code then return "Use Recovery Code first, or save the tax once to make one." end
+	local count = 0
+	for _, group in ipairs(ns.Groups(guild)) do
+		if group.owed ~= 0 then
+			local main = group[1]
+			local fixes = { [main.name] = main.paid + group.owed }
+			if fixes[main.name] < 0 then -- more credit than the main paid: alts paid it
+				fixes[main.name] = group.tax
+				for i = 2, #group do
+					if group[i].paid > 0 then fixes[group[i].name] = 0 end
+				end
+			end
+			for name, total in pairs(fixes) do
+				local problem = ns.CorrectPayment(name, total)
+				if problem then return problem end
+			end
+			count = count + 1
+		end
+	end
+	return nil, count
+end
+
+function ns.Recount()
+	local guild = ns.Guild()
+	if not guild or not IsGuildLeader() then return "Only the guild master can recount payments." end
+	if not lastLog then return "Open the guild bank first, so that the addon can read its money log." end
+	if #lastLog >= BANK_LOG_SIZE then return "The money log is full, so older deposits are missing from it. Use Correct Payment instead." end
+	local totals = {}
+	for _, entry in ipairs(lastLog) do
+		local key = entry.name and Key(entry.name)
+		if entry.kind == "deposit" then
+			totals[key] = (totals[key] or 0) + entry.amount
+		elseif entry.kind == "withdraw" and key then
+			totals[key] = (totals[key] or 0) - entry.amount
+		end
+	end
+	local count = 0
+	for name, member in pairs(guild.members) do
+		local _, _, paid = ns.Totals(member)
+		local target = totals[name] or 0
+		if member.installs and paid ~= target then
+			local problem = ns.CorrectPayment(name, target)
+			if problem then return problem end
+			count = count + 1
+		end
+	end
+	return nil, count
 end
 
 -- Returns a reason when the settings can't be saved.
@@ -1459,7 +1558,7 @@ local function Record(guild, key, text, passedOn, relayed)
 end
 
 -- Someone who confirms announced a payment.
-local function Announced(guild, name, amount, serial)
+local function Announced(guild, name, amount, serial, taken)
 	local member = Member(guild, name)
 	local fixed = member.corrected
 	if (fixed and fixed.serial or 0) ~= (serial or 0) then
@@ -1468,6 +1567,12 @@ local function Announced(guild, name, amount, serial)
 			correctionsToSend[name] = true
 			Soon()
 		end
+		return
+	end
+	if taken then
+		SetTaken(member, amount)
+		if (member.withdrawn or 0) > amount and ns.Confirms(guild, MyRank()) then ledger[name] = ledger[name] or "P" end
+		ns.Refresh()
 		return
 	end
 	SetPaid(member, amount)
@@ -1512,9 +1617,9 @@ local function OnMessage(prefix, text, channel, sender)
 		ns.Refresh()
 		return
 	end
-	local fixedName, fixedTotal, fixedSent, fixedSerial, fixedSignature = text:match("^C:([^:|]+):(%d+):(%d+):(%d+):([%w_%-]+)$")
+	local fixedName, fixedTotal, fixedSent, fixedSerial, fixedSignature = text:match("^C:([^:|]+):(%-?%d+):(%d+):(%d+):([%w_%-]+)$")
 	if fixedName and #fixedSignature == 86 then
-		OnCorrection(guild, fixedName, math.min(tonumber(fixedTotal), MAX_COPPER), math.min(tonumber(fixedSent), MAX_COPPER), tonumber(fixedSerial), fixedSignature)
+		OnCorrection(guild, fixedName, math.max(-MAX_COPPER, math.min(tonumber(fixedTotal), MAX_COPPER)), math.min(tonumber(fixedSent), MAX_COPPER), tonumber(fixedSerial), fixedSignature)
 		return
 	end
 	local hashes = text:match("^I:([%w_%-]+)$")
@@ -1618,7 +1723,14 @@ local function OnMessage(prefix, text, channel, sender)
 		if ns.Confirms(guild, Rank(key)) then Announced(guild, name, tonumber(amount)) end
 		return
 	end
-	local list = text:match("^Q:(.+)$")
+	local list = text:match("^D:(.+)$")
+	if list then
+		if ns.Confirms(guild, Rank(key)) then
+			for taker, total, serial in list:gmatch("([^=,:|@]+)=(%d+)@?(%d*)") do Announced(guild, taker, tonumber(total), tonumber(serial), true) end
+		end
+		return
+	end
+	list = text:match("^Q:(.+)$")
 	if list then
 		if ns.Confirms(guild, Rank(key)) then
 			for payer, total, serial in list:gmatch("([^=,:|@]+)=(%d+)@?(%d*)") do Announced(guild, payer, tonumber(total), tonumber(serial)) end

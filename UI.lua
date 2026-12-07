@@ -107,6 +107,32 @@ StaticPopupDialogs.STOOLTRACKER_CORRECT = {
 	end,
 }
 
+StaticPopupDialogs.STOOLTRACKER_CLEAR = {
+	text = "Set every account's balance to zero?\nOwed tax is forgiven and credit is removed, in everyone's addon. Earnings and tax stay.",
+	button1 = "Clear Balances",
+	button2 = CANCEL,
+	timeout = 0,
+	whileDead = true,
+	hideOnEscape = true,
+	OnAccept = function()
+		local problem, count = ns.ClearBalances()
+		print("Stool Tracker: " .. (problem or ("cleared %d %s."):format(count, count == 1 and "account" or "accounts")))
+	end,
+}
+
+StaticPopupDialogs.STOOLTRACKER_RECOUNT = {
+	text = "Set what everyone has paid to their deposits less their withdrawals in the guild bank's money log?\nThis replaces wrong totals in everyone's addon. Open the guild bank first.",
+	button1 = "Recount",
+	button2 = CANCEL,
+	timeout = 0,
+	whileDead = true,
+	hideOnEscape = true,
+	OnAccept = function()
+		local problem, count = ns.Recount()
+		print("Stool Tracker: " .. (problem or ("corrected %d %s."):format(count, count == 1 and "character" or "characters")))
+	end,
+}
+
 local function CreateDetails(panel)
 	local details = CreateDialog(panel, 380, 272)
 	local correct = CreateFrame("Button", nil, details, "UIPanelButtonTemplate")
@@ -311,6 +337,23 @@ local function CreateMenu(panel)
 		local problem = ns.SaveSettings(rate:GetText(), kinds, chosen)
 		status:SetText(problem or "")
 		if not problem then menu:Hide() end
+	end)
+
+	local recount = CreateFrame("Button", nil, menu, "UIPanelButtonTemplate")
+	recount:SetSize(130, 22)
+	recount:SetPoint("BOTTOMRIGHT", -24, 16)
+	local clear = CreateFrame("Button", nil, menu, "UIPanelButtonTemplate")
+	clear:SetSize(130, 22)
+	clear:SetPoint("BOTTOM", recount, "TOP", 0, 4)
+	clear:SetText("Clear Balances")
+	clear:SetScript("OnClick", function()
+		menu:Hide()
+		StaticPopup_Show("STOOLTRACKER_CLEAR")
+	end)
+	recount:SetText("Recount Payments")
+	recount:SetScript("OnClick", function()
+		menu:Hide()
+		StaticPopup_Show("STOOLTRACKER_RECOUNT")
 	end)
 
 	local code = CreateFrame("Button", nil, menu, "UIPanelButtonTemplate")
@@ -523,7 +566,7 @@ local function Build()
 				row[2]:SetText(GetMoneyString(entry.earned, true))
 				local group = entry.group
 				row[3]:SetText(GetMoneyString(group and StoolTrackerDB.hideAlts and group.tax or entry.tax, true))
-				row[4]:SetText(group and GetMoneyString(group.paid, true) or "")
+				row[4]:SetText(group and (group.paid < 0 and "-" or "") .. GetMoneyString(math.abs(group.paid), true) or "")
 				local canApprove = group and group.pending > 0 and IsGuildLeader() or false
 				row.group = group
 				row.approve:SetShown(canApprove)
