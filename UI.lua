@@ -145,6 +145,22 @@ local function CreateDetails(panel)
 		details:Hide()
 		StaticPopup_Show("STOOLTRACKER_CORRECT", details.name, nil, { name = details.name, paid = paid })
 	end)
+	local dismiss = CreateFrame("Button", nil, details, "UIPanelButtonTemplate")
+	dismiss:SetSize(110, 22)
+	dismiss:SetPoint("BOTTOMLEFT", 16, 14)
+	dismiss:SetText("Dismiss")
+	dismiss:SetScript("OnClick", function()
+		local problem = ns.Dismiss(details.name)
+		if problem then print("Stool Tracker: " .. problem) end
+		details:Hide()
+	end)
+	dismiss:SetScript("OnEnter", function(self)
+		GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+		GameTooltip:SetText("Dismiss")
+		GameTooltip:AddLine("Stop showing this member's untracked gold and time without the addon in red, for example after a crash. Anything new shows again.", 1, 1, 1, true)
+		GameTooltip:Show()
+	end)
+	dismiss:SetScript("OnLeave", GameTooltip_Hide)
 	local lines = {}
 	for i = 1, #ns.KINDS + 2 do -- also gold without a source, and the total
 		local line = {}
@@ -157,6 +173,8 @@ local function CreateDetails(panel)
 	function details:Update(guild, names, month, period)
 		local member = guild.members[self.name]
 		correct:SetShown(IsGuildLeader() and member ~= nil and member.installs ~= nil)
+		local flaggedGold, flaggedOff = ns.Flagged(member or {})
+		dismiss:SetShown(IsGuildLeader() and member ~= nil and (flaggedGold > 0 or flaggedOff > 0))
 		self.title:SetText(self.name .. (#names > 1 and " and alts: " or ": ") .. period)
 		local list, total = ns.Breakdown(guild, names, month)
 		list[#list + 1] = { NORMAL_FONT_COLOR:WrapTextInColorCode("Total earned"), total }
@@ -552,9 +570,10 @@ local function Build()
 				local member = ns.Guild().members[entry.name]
 				row.oldVersion = member and ns.OldVersion(entry.name, member)
 				local sees = ns.SeesNotices(ns.Guild()) -- the guild master and the ranks that confirm payments
-				local untracked = (sees or StoolTrackerDB.money[entry.name]) and entry.untracked or 0 -- and each player their own
-				local _, off, times = ns.Unseen(sees and member or {})
-				row.off = off > 0 and ("Played %d min without Stool Tracker, %d %s. The addon was off, or the game closed without logging out.")
+				local flaggedGold, off, times = ns.Flagged(member or {})
+				local untracked = (sees or StoolTrackerDB.money[entry.name]) and flaggedGold or 0 -- and each player their own
+				if not sees then off = 0 end
+				row.off = off > 0 and ("Played %d min without Stool Tracker, %d %s. The addon was off, or the game crashed while no guildmate with the addon was online.")
 					:format(math.ceil(off / 60), times, times == 1 and "time" or "times") or nil
 				if untracked > 0 or row.off then
 					name = RED_FONT_COLOR:WrapTextInColorCode(name)

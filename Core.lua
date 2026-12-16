@@ -16,12 +16,14 @@ local HISTORY_RETRY = 120 -- seconds without a history message before asking aga
 local MAX_COPPER = 1e12
 local BANK_LOG_SIZE = 25 -- money log entries the game keeps
 local OFF_SECONDS = 120 -- played time unaccounted for before it counts as played without the addon
+local CRASH_SECONDS = 20 -- after login, how long guildmates have to say the last session ran with the addon
 local EXPECT_SECONDS = 5 -- how long after a mail/quest/trade/bank take its gold can still arrive
 local DEFAULT_KINDS = "lqvac"
 local TRANSFERS = "gmrt" -- from other players: only counted as earned when taxed
 local NEVER = "x" -- refunds and bank withdrawals
 
 ns.MAX_BRACKETS = 5
+ns.PAYMENT_VERSION = "0.6.4" -- older versions could count a deposit more than once, so their payment totals are ignored
 
 ns.KINDS = { -- letter saved and sent, label
 	{ "l", "Loot" },
@@ -118,6 +120,12 @@ function ns.OldVersion(name, member)
 	if StoolTrackerDB.money[name] then return end -- our own characters run this copy
 	if member.version then return ns.Newer(ns.VERSION, member.version) and member.version or nil end
 	return FirstHand(member) and "older" or nil
+end
+
+-- Whether payment totals from that member's addon can be believed.
+local function CountsRight(guild, key)
+	local member = guild.members[key]
+	return key == MyKey() or not ns.Newer(ns.PAYMENT_VERSION, member and member.version or "0") -- versions before 0.5.9 never say theirs
 end
 
 local function Names(member, alt)
@@ -349,6 +357,7 @@ local pendingDeposit, paidBefore -- a deposit on its way, and what we had paid t
 local pendingBuyback -- shortcut: one at a time, queue them if buybacks faster than the server answers get missed
 local dirty, settingsDirty, altsDirty = false, false, false
 local versionDirty, warned = false, false
+local gapGold, gapOff, gapsDone, crashed = 0, 0, false, false -- see ApplyGaps
 local ledger = {} -- names whose confirmed records we must send: true for all, "P" for payments only
 local Broadcast
 local SendWithdrawals -- below
@@ -645,7 +654,11 @@ local function ConfirmDeposits()
 	lastLog = log
 	local function Counted(key) -- the member, with logPaid started where earlier versions' reads left it
 		local member = Member(guild, key)
-		member.logPaid = member.logPaid or member.base or 0
+		if not member.logPaid then
+			-- before 0.6.1 a correction set base to its total: counting from there would count it twice
+			member.logPaid = member.corrected and not member.logOffset and 0 or member.base or 0
+			if member.corrected then member.logOffset = member.logOffset or 0 end
+		end
 		member.base, member.sentBase = nil, nil
 		return member
 	end
@@ -1049,6 +1062,7 @@ local function SendSettings(guild)
 end
 
 local knownBy, paymentsOf = {}, {} -- by sender, what came just before their "?"
+local crashAnswers = {} -- who we are about to tell their last session ran with the addon
 
 -- Sends what's waiting in a few seconds instead of at the next 30-second round.
 local soonAt = 0 -- when the next one is due
@@ -1061,6 +1075,20 @@ end
 
 -- Signed corrections of confirmed payments (C), passed on by anyone. By name, the ones we owe someone.
 local correctionsToSend = {}
+
+-- Signed dismissals (DS): the guild master saw a member's untracked gold and time without the addon up to there.
+local dismissalsToSend = {}
+
+local function SendDismissals(guild)
+	for name in pairs(dismissalsToSend) do
+		local seen = guild.members[name] and guild.members[name].dismissed
+		if seen and not Send(("DS:%s:%.0f:%.0f:%.0f:%s"):format(name, seen.untracked, seen.off, seen.serial, seen.signature)) then
+			return false
+		end
+		dismissalsToSend[name] = nil
+	end
+	return true
+end
 
 local function SendCorrections(guild)
 	for name in pairs(correctionsToSend) do
@@ -1078,6 +1106,7 @@ function Broadcast()
 	if not guild then return end
 	Release(guild)
 	if next(correctionsToSend) and not SendCorrections(guild) then return Soon(RETRY_SECONDS) end
+	if next(dismissalsToSend) and not SendDismissals(guild) then return Soon(RETRY_SECONDS) end
 	if versionDirty and Send("N:" .. ns.VERSION) then versionDirty = false end
 	if settingsDirty and SendSettings(guild) then settingsDirty = false end
 	if dirty then
@@ -1143,6 +1172,41 @@ end
 
 local function CorrectionText(name, total, sent, serial)
 	return ("StoolTracker:%s:correct:%s:%.0f:%.0f:%.0f"):format((GetGuildInfo("player")), name, total, sent, serial)
+end
+
+local function DismissText(name, untracked, off, serial)
+	return ("StoolTracker:%s:dismiss:%s:%.0f:%.0f:%.0f"):format((GetGuildInfo("player")), name, untracked, off, serial)
+end
+
+-- A dismissal from anyone: applies when the guild master signed it and it is newer than ours.
+local function OnDismissal(guild, name, untracked, off, serial, signature)
+	local member = Member(guild, name)
+	local seen = member.dismissed
+	if seen and serial <= seen.serial then
+		if serial == seen.serial then dismissalsToSend[name] = nil end -- someone else sent it
+		return
+	end
+	if not guild.key or not ns.Verify(ns.FromText(guild.key), DismissText(name, untracked, off, serial), ns.FromText(signature)) then return end
+	member.dismissed = { untracked = untracked, off = off, serial = serial, signature = signature }
+	ns.Refresh()
+end
+
+-- The guild master marks name's untracked gold and time without the addon as seen. Returns a reason when it can't.
+function ns.Dismiss(name)
+	local guild = ns.Guild()
+	if not guild or not IsGuildLeader() then return "Only the guild master can dismiss this." end
+	if not guild.code then return "Use Recovery Code first, or save the tax once to make one." end
+	local member = guild.members[name]
+	if not member or not member.installs then return "No such member." end
+	local untracked, off = ns.Unseen(member)
+	local seen = member.dismissed
+	local serial = math.max(GetServerTime(), seen and seen.serial + 1 or 0)
+	local secret, public = ns.CodeKeys(guild.code)
+	member.dismissed = nil -- so that ours applies
+	OnDismissal(guild, name, untracked, off, serial, ns.ToText(ns.Sign(secret, public, DismissText(name, untracked, off, serial))))
+	dismissalsToSend[name] = true
+	Broadcast()
+	ns.Redraw()
 end
 
 -- A correction from anyone: applies when the guild master signed it and it is newer than ours.
@@ -1431,6 +1495,13 @@ local function ApplyPendingSettings()
 end
 
 -- Untracked gold and time played without the addon, over all of a member's installs.
+-- Untracked gold and time without the addon that the guild master hasn't dismissed.
+function ns.Flagged(member)
+	local untracked, off, times = ns.Unseen(member)
+	local seen = member.dismissed
+	return untracked - (seen and seen.untracked or 0), off - (seen and seen.off or 0), times
+end
+
 function ns.Unseen(member)
 	local untracked, off, times = 0, 0, 0
 	for _, install in pairs(member.installs or {}) do
@@ -1469,7 +1540,7 @@ local function Notice(guild, key)
 			wipe(notices)
 			if not lines[1] then return end
 			table.sort(lines)
-			print("|cffffd100Stool Tracker:|r " .. table.concat(lines, "; ") .. ". The addon was off, or the game closed without logging out.")
+			print("|cffffd100Stool Tracker:|r " .. table.concat(lines, "; ") .. ". The addon was off, or the game crashed while no guildmate with the addon was online.")
 		end)
 	end
 	local change = notices[key] or { untracked = 0, off = 0 }
@@ -1593,6 +1664,7 @@ local function OnMessage(prefix, text, channel, sender)
 		settingsDirty, versionDirty = true, true
 		for name, member in pairs(guild.members) do
 			if member.corrected then correctionsToSend[name] = true end
+			if member.dismissed then dismissalsToSend[name] = true end
 		end
 		local mine = guild.members[MyKey()] and AccountHash(guild, MyKey(), StoolTrackerDB.install)
 		if not mine or not knownBy[key] or not knownBy[key][mine] then dirty, altsDirty = true, true end
@@ -1617,9 +1689,35 @@ local function OnMessage(prefix, text, channel, sender)
 		ns.Refresh()
 		return
 	end
+	local seenName, seenUntracked, seenOff, seenSerial, seenSignature = text:match("^DS:([^:|]+):(%d+):(%d+):(%d+):([%w_%-]+)$")
+	if seenName and #seenSignature == 86 then
+		OnDismissal(guild, seenName, math.min(tonumber(seenUntracked), MAX_COPPER), math.min(tonumber(seenOff), MAX_COPPER), tonumber(seenSerial), seenSignature)
+		return
+	end
 	local fixedName, fixedTotal, fixedSent, fixedSerial, fixedSignature = text:match("^C:([^:|]+):(%-?%d+):(%d+):(%d+):([%w_%-]+)$")
 	if fixedName and #fixedSignature == 86 then
 		OnCorrection(guild, fixedName, math.max(-MAX_COPPER, math.min(tonumber(fixedTotal), MAX_COPPER)), math.min(tonumber(fixedSent), MAX_COPPER), tonumber(fixedSerial), fixedSignature)
+		return
+	end
+	local askId, askEarned = text:match("^V:(%x+):(%d+)$")
+	if askId then
+		local member = guild.members[key]
+		local install = member and member.installs and member.installs[askId]
+		if install and not install.relayed and install.earned > tonumber(askEarned) then
+			crashAnswers[key] = true
+			C_Timer.After(1 + math.random() * 4, function() -- one answer is enough
+				if crashAnswers[key] then
+					crashAnswers[key] = nil
+					Send("F:" .. key)
+				end
+			end)
+		end
+		return
+	end
+	local crashedName = text:match("^F:(.+)$")
+	if crashedName then
+		if crashedName == MyKey() then crashed = true end
+		crashAnswers[crashedName] = nil
 		return
 	end
 	local hashes = text:match("^I:([%w_%-]+)$")
@@ -1720,19 +1818,19 @@ local function OnMessage(prefix, text, channel, sender)
 	local name, id, earned, tax, untracked, amount
 	name, amount = text:match("^P:([^:|]+):" .. BANK .. ":(%d+)$")
 	if name then
-		if ns.Confirms(guild, Rank(key)) then Announced(guild, name, tonumber(amount)) end
+		if ns.Confirms(guild, Rank(key)) and CountsRight(guild, key) then Announced(guild, name, tonumber(amount)) end
 		return
 	end
 	local list = text:match("^D:(.+)$")
 	if list then
-		if ns.Confirms(guild, Rank(key)) then
+		if ns.Confirms(guild, Rank(key)) and CountsRight(guild, key) then
 			for taker, total, serial in list:gmatch("([^=,:|@]+)=(%d+)@?(%d*)") do Announced(guild, taker, tonumber(total), tonumber(serial), true) end
 		end
 		return
 	end
 	list = text:match("^Q:(.+)$")
 	if list then
-		if ns.Confirms(guild, Rank(key)) then
+		if ns.Confirms(guild, Rank(key)) and CountsRight(guild, key) then
 			for payer, total, serial in list:gmatch("([^=,:|@]+)=(%d+)@?(%d*)") do Announced(guild, payer, tonumber(total), tonumber(serial)) end
 		end
 		return
@@ -1749,6 +1847,22 @@ end
 
 local AskPlayed -- below
 
+-- Gold and played time from between our last logout and this login. Only a logout saves, so a crash leaves the
+-- same gap as playing with the addon off. But during a crash the addon ran and told guildmates our totals:
+-- if one of them has higher totals for us than we have now, the gap was a crash and doesn't count.
+local function ApplyGaps()
+	gapsDone = true
+	local guild = ns.Guild()
+	if crashed or not guild or gapGold <= 0 and gapOff <= 0 then return end
+	local mine = Install(Member(guild, MyKey()), StoolTrackerDB.install)
+	mine.untracked = mine.untracked + gapGold
+	if gapOff > 0 then mine.off, mine.offTimes = (mine.off or 0) + gapOff, (mine.offTimes or 0) + 1 end
+	gapGold, gapOff = 0, 0
+	dirty = true
+	Broadcast()
+	ns.Refresh()
+end
+
 local handlers = {
 	PLAYER_LOGIN = function()
 		StoolTrackerDB = StoolTrackerDB or {}
@@ -1763,10 +1877,7 @@ local handlers = {
 		C_Timer.After(10, function()
 			dirty, settingsDirty, altsDirty = true, true, true
 			local guild = ns.Guild()
-			if guild and gap > 0 then
-				local mine = Install(Member(guild, MyKey()), StoolTrackerDB.install)
-				mine.untracked = mine.untracked + gap
-			end
+			gapGold, gapOff, gapsDone, crashed = math.max(0, gap), 0, false, false
 			if guild and guild.configured then guild.waiting = nil end
 			for _, member in pairs(guild and guild.members or {}) do
 				member.replied, member.changedAt, member.paidAt = nil, nil, nil -- from a test version
@@ -1780,6 +1891,11 @@ local handlers = {
 			if guild then Ask(guild) elseif IsInGuild() then Send("?") end
 			if guild and Answers(guild) < HISTORY_ANSWERS then AskHistory(guild) end
 			AskPlayed()
+			if guild then
+				local mine = Install(Member(guild, MyKey()), StoolTrackerDB.install)
+				Send(("V:%s:%.0f"):format(StoolTrackerDB.install, mine.earned)) -- does anyone know more of us than we do?
+			end
+			C_Timer.After(CRASH_SECONDS, ApplyGaps)
 			Broadcast() -- also adds this character's row
 			ns.Refresh()
 		end)
@@ -1861,12 +1977,8 @@ handlers.TIME_PLAYED_MSG = function(total)
 	local last = StoolTrackerDB.played[MyKey()]
 	local guild = ns.Guild()
 	if not playedAt and last and total - last > OFF_SECONDS and guild then
-		local me = Member(guild, MyKey())
-		local mine = Install(me, StoolTrackerDB.install)
-		mine.off, mine.offTimes = (mine.off or 0) + total - last, (mine.offTimes or 0) + 1
-		dirty = true
-		Broadcast()
-		ns.Refresh()
+		gapOff = total - last
+		if gapsDone then ApplyGaps() end -- the answer came late
 	end
 	playedAt, playedThen = GetTime(), total
 end

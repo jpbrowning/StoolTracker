@@ -13,7 +13,7 @@
 - **Pay in the guild bank:** opening the guild bank offers to deposit what you owe. Extra counts as credit, and withdrawals count against what you've paid.
 - **Confirmed payments:** officers and ranks the guild master picks confirm deposits by reading the guild bank's money log.
 - **Guild master tools:** correct a member's payment, recount everyone's payments from the money log, or clear every balance to zero, all signed so other members' addons accept them.
-- **Playing with the addon off:** the guild master and confirming ranks are told when a member played with the addon off, or gained gold it couldn't track.
+- **Playing with the addon off:** the guild master and confirming ranks are told when a member played with the addon off, or gained gold it couldn't track. Crashes that a guildmate's addon saw don't count, and the guild master can dismiss what does.
 - **Mains and alts:** characters on the same account share one tax bill, with each character's own earnings and tax shown.
 - **Monthly history and overdue tax,** in Pacific time, with a breakdown of where each member's gold came from.
 - **Works without the guild master online:** tax settings are signed by the guild master, so any member can pass them on and nobody can fake them. A recovery code restores the guild master's key after a reinstall.

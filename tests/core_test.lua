@@ -99,9 +99,11 @@ ChatFrame1 = {
 	RegisterEvent = function() chatShown = true end,
 }
 local ns = {}
+local function trustAll() ns.PAYMENT_VERSION = "0" end -- most tests send payments without saying their version
 assert(loadfile("Ed25519.lua"))("StoolTracker", ns)
 assert(loadfile("Keys.lua"))("StoolTracker", ns)
 assert(loadfile("Core.lua"))("StoolTracker", ns)
+trustAll()
 assert(not ns.NewCode(), "no key without randomness")
 for i = 1, 200 do ns.Stir(i, math.random(), 0) end
 fire("GUILD_ROSTER_UPDATE") -- before login: must not error
@@ -1366,4 +1368,114 @@ leader, myRank = false, 1
 banker.corrected, banker.payments, banker.withdrawn = nil, { ba = 70000 }, nil
 receive(negative, "Thief-Guy")
 assert(paidOf("Bank Er") == -49000, "other addons take it too")
+
+-- payment totals from addons that could count a deposit twice are ignored
+newcomer()
+delayed = nil
+ns.PAYMENT_VERSION = "0.6.4"
+leader, myRank = false, 1
+roster = { { "Boss-Man", 0 }, { "Old-Off", 1 }, { "New-Off", 1 }, { "Pay-Er", 3 }, { "Jo-Smith", 1 } }
+receive("T:ab:10000:1000:0:500", "Pay-Er")
+local pay = guild.members["Pay Er"]
+receive("Q:Pay Er=1000,A B=1,C D=1,E F=1", "Old-Off")
+receive("P:Pay Er:ba:1000", "Old-Off")
+assert(not pay.payments.ba, "an addon that never said its version")
+receive("N:0.6.3", "Old-Off")
+receive("Q:Pay Er=1000,A B=1,C D=1,E F=1", "Old-Off")
+receive("D:Pay Er=1", "Old-Off")
+assert(not pay.payments.ba and not pay.withdrawn, "nor an older one")
+receive("N:0.6.4", "New-Off")
+receive("Q:Pay Er=500,A B=1,C D=1,E F=1", "New-Off")
+assert(pay.payments.ba == 500, "a fixed one counts")
+receive("N:0.7", "Boss-Man")
+receive("P:Pay Er:ba:600", "Boss-Man")
+assert(pay.payments.ba == 600, "and newer ones")
+-- a correction an older version received, then the update
+pay.corrected, pay.payments, pay.logPaid, pay.logOffset, pay.base = { total = 300, sent = 0, serial = 5, signature = "x" }, { ba = 300 }, nil, nil, 300
+openBank()
+bankLog = { { "deposit", "Al-Bee", 5, 0 } }
+fire("GUILDBANKLOG_UPDATE")
+bankLog[2] = { "deposit", "Pay-Er", 50, 0 }
+fire("GUILDBANKLOG_UPDATE")
+assert(pay.payments.ba == 350, "counted from the correction, not twice: " .. pay.payments.ba)
+trustAll()
+
+-- a crash isn't playing without the addon, when a guildmate saw the session
+newcomer()
+leader, myRank = false, 3
+roster = { { "Boss-Man", 0 }, { "Jo-Smith", 3 }, { "Wit-Ness", 3 } }
+StoolTrackerDB.played = { ["Jo Smith"] = 5000 }
+played = 5000 + 3600
+local mineBefore = mine().off or 0
+money = money + 777
+delayed = {}
+wipe(msgs)
+fire("PLAYER_LOGIN")
+local function runTimers() while delayed[1] do table.remove(delayed, 1)() end end
+local asked
+while not asked and delayed[1] do -- up to the login asking
+	table.remove(delayed, 1)()
+	asked = table.concat(msgs, "|"):match("V:%x+:%d+")
+end
+assert(asked, "asks whether anyone knows more of us")
+receive("F:Jo Smith", "Wit-Ness")
+runTimers()
+assert((mine().off or 0) == mineBefore and mine().untracked == 0, "a crash: neither time nor gold is flagged")
+-- without an answer it still counts
+StoolTrackerDB.played = { ["Jo Smith"] = 9000 }
+played = 9000 + 1200
+money = money + 300
+fire("PLAYER_LOGOUT")
+StoolTrackerDB.money["Jo Smith"] = money - 300
+StoolTrackerDB.played["Jo Smith"] = 9000
+delayed = {}
+fire("PLAYER_LOGIN")
+runTimers()
+assert((mine().off or 0) == mineBefore + 1200 and mine().untracked == 300, "no answer: time and gold count " .. tostring(mine().off))
+-- answering someone else's question
+delayed = {}
+receive("T:ee:5000:500:0:0", "Wit-Ness")
+wipe(msgs)
+receive("V:ee:5000", "Wit-Ness")
+receive("V:ef:1", "Wit-Ness")
+assert(#delayed == 0, "nothing to say when we know no more")
+receive("V:ee:4000", "Wit-Ness")
+assert(#delayed == 1)
+runTimers()
+assert(table.concat(msgs, "|"):find("F:Wit Ness", 1, true), "tells them")
+receive("V:ee:4000", "Wit-Ness") receive("F:Wit Ness", "Boss-Man")
+wipe(msgs) runTimers()
+assert(not table.concat(msgs, "|"):find("F:", 1, true), "unless someone else already did")
+delayed = nil
+
+-- the guild master dismisses a red name
+newcomer()
+delayed = nil
+leader, myRank = true, 0
+roster = { { "Jo-Smith", 0 }, { "Cra-Sher", 3 }, { "Off-Icer", 1 } }
+assert(ns.SaveSettings("10", "lqvac", "1") == nil)
+receive("T:fa:5000:500:777:0", "Cra-Sher")
+receive("U:fa:3600:1", "Cra-Sher")
+local crasher = guild.members["Cra Sher"]
+local function flagged() local gold, off = ns.Flagged(crasher) return gold, off end
+assert(select(1, flagged()) == 777 and select(2, flagged()) == 3600)
+wipe(msgs)
+assert(ns.Dismiss("Cra Sher") == nil)
+assert(flagged() == 0 and select(2, flagged()) == 0, "nothing red any more")
+local dismissal
+for _, text in ipairs(msgs) do dismissal = text:match("^DS:.+") or dismissal end
+assert(dismissal and dismissal:find("^DS:Cra Sher:777:3600:"), tostring(dismissal))
+receive("U:fa:3700:2", "Cra-Sher")
+assert(select(2, flagged()) == 100, "anything new shows again")
+-- other addons take it, and nobody can fake one
+leader, myRank = false, 1
+crasher.dismissed = nil
+receive((dismissal:gsub(":777:", ":99999:")), "Thief-Guy")
+assert(flagged() == 777, "a changed one is refused")
+receive(dismissal, "Thief-Guy")
+assert(flagged() == 0 and select(2, flagged()) == 100)
+wipe(msgs)
+receive("?", "Off-Icer") tick()
+assert(table.concat(msgs, "|"):find("DS:Cra Sher:", 1, true), "passed on to whoever logs in")
+assert(ns.Dismiss("Cra Sher"):find("guild master"))
 io.write("ok", string.char(10))
