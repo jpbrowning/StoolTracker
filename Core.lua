@@ -66,6 +66,7 @@ end
 -- A member's totals are kept per install (a random id for each saved data file) and merged by
 -- maximum, so a wiped or edited file can only add to what others already know, never lower it.
 --   installs[id] = { earned, tax, untracked, kinds, months = { [month] = { earned, tax, kinds } } }
+--   repaired = what the member's guild repairs cost, by their own addon: the money log shows those as withdrawals
 --   kinds = { [letter from ns.KINDS] = earned }   off, offTimes = seconds and times played without the addon   payments[id] = copper confirmed deposited, withdrawn = confirmed taken back
 local function Member(guild, key)
 	local member = guild.members[key]
@@ -353,7 +354,8 @@ local lastMoney
 local expected, expectExpires = {}, 0
 local merchantUntil = 0
 local tradeIn, tradeKind = 0, "t"
-local pendingDeposit, paidBefore -- a deposit on its way, and what we had paid then
+local pendingDeposit, depositUntil -- a deposit on its way, and until when
+local DEPOSIT_SECONDS = 10 -- a deposit the game hasn't taken by then failed
 local pendingBuyback -- shortcut: one at a time, queue them if buybacks faster than the server answers get missed
 local dirty, settingsDirty, altsDirty = false, false, false
 local versionDirty, warned = false, false
@@ -417,10 +419,11 @@ local function OnMoney()
 	StoolTrackerDB.money[MyKey()] = money
 	if delta < 0 then
 		local guild = ns.Guild()
+		if pendingDeposit and GetTime() > depositUntil then pendingDeposit = nil end
 		if guild and pendingDeposit and delta == -pendingDeposit then
 			local me = Member(guild, MyKey())
-			-- not what is paid now: an officer's own client may have confirmed this deposit from the log already
-			me.sent = math.max(me.sent, paidBefore or 0) + pendingDeposit
+			-- only what we reported: what was paid can be a correction or Clear Balances, which aren't deposits
+			me.sent = me.sent + pendingDeposit
 			pendingDeposit = nil
 			dirty = true
 			Broadcast()
@@ -480,6 +483,18 @@ end
 hooksecurefunc("TakeInboxMoney", OnTakeMail)
 hooksecurefunc("AutoLootMailItem", OnTakeMail)
 hooksecurefunc("GetQuestReward", function() Expect("q", GetRewardMoney() or 0) end)
+-- Guild repairs show in the money log as withdrawals: say how much of ours were repairs.
+if RepairAllItems then
+	hooksecurefunc("RepairAllItems", function(guildBank)
+		local cost = GetRepairAllCost()
+		local guild = guildBank and cost and cost > 0 and ns.Guild()
+		if not guild then return end
+		local me = Member(guild, MyKey())
+		me.repaired = (me.repaired or 0) + cost
+		dirty = true
+		Broadcast() -- before an officer reads the log, or it counts as a withdrawal
+	end)
+end
 hooksecurefunc("BuybackItem", function(index)
 	local _, _, price = GetBuybackItemInfo(index)
 	pendingBuyback = price
@@ -495,9 +510,7 @@ end
 
 if DepositGuildBankMoney then
 	hooksecurefunc("DepositGuildBankMoney", function(amount)
-		local guild = ns.Guild()
-		local me = guild and guild.members[MyKey()]
-		pendingDeposit, paidBefore = amount, me and Deposits(me) or 0
+		pendingDeposit, depositUntil = amount, GetTime() + DEPOSIT_SECONDS
 	end)
 end
 
@@ -511,6 +524,8 @@ StaticPopupDialogs.STOOLTRACKER_PAY = {
 	OnAccept = function(_, data)
 		if GuildBankFrame and GuildBankFrame:IsShown() then
 			DepositGuildBankMoney(data.amount)
+		else
+			print("Stool Tracker: the guild bank closed, so nothing was paid. Open it again to pay.")
 		end
 	end,
 }
@@ -573,7 +588,7 @@ function ns.Approve(name, total)
 end
 
 StaticPopupDialogs.STOOLTRACKER_APPROVE = {
-	text = "Approve this payment?\n%s\nCheck the guild bank's money log first.",
+	text = "Approve this payment?\n%s\nCheck the guild bank's money log first: a member's addon could report too much.",
 	button1 = "Approve",
 	button2 = CANCEL,
 	timeout = 0,
@@ -643,7 +658,21 @@ local function SetTaken(member, total)
 	if member.withdrawn == 0 then member.withdrawn = nil end
 end
 
-local lastLog -- our last read, for a recount
+local lastLog -- our last read, for a recount and for approving
+
+-- The newest deposits by name in the money log we last read, as text, or nil when we haven't read it.
+function ns.LogDeposits(name, count)
+	if not lastLog then return end
+	local found = {}
+	for i = #lastLog, 1, -1 do
+		local entry = lastLog[i]
+		if entry.kind == "deposit" and entry.name and Key(entry.name) == name then
+			found[#found + 1] = GetMoneyString(entry.amount, true)
+			if #found == count then break end
+		end
+	end
+	return #found > 0 and table.concat(found, ", ") or "none"
+end
 
 local function ConfirmDeposits()
 	local guild = ns.Guild()
@@ -676,7 +705,9 @@ local function ConfirmDeposits()
 			changed[Key(entry.name)] = member
 		elseif entry.kind == "withdraw" and entry.name then
 			local member = Counted(Key(entry.name))
-			member.logTaken = (member.logTaken or 0) + entry.amount
+			local repair = math.min(entry.amount, math.max(0, (member.repaired or 0) - (member.repairsSeen or 0)))
+			member.repairsSeen = (member.repairsSeen or 0) + repair -- repairs, not taking tax back
+			member.logTaken = (member.logTaken or 0) + entry.amount - repair
 			SetTaken(member, LogTaken(member))
 			changed[Key(entry.name)] = member
 		end
@@ -696,7 +727,7 @@ local function ConfirmDeposits()
 	end
 	for key, member in pairs(changed) do
 		SetPaid(member, LogPaid(member))
-		ledger[key] = true
+		ledger[key] = ledger[key] or "P"
 	end
 	guild.bankLog = {}
 	for i, entry in ipairs(log) do guild.bankLog[i] = entry.id end
@@ -851,15 +882,12 @@ end
 local function SendRecords(guild, key)
 	local member = guild.members[key]
 	if not member or not member.installs then return true end
-	for id, install in pairs(ledger[key] == true and IsGuildLeader() and member.installs or {}) do
+	for id, install in pairs(IsGuildLeader() and member.installs or {}) do
 		if not Send(("E:%s:%s:%.0f:%.0f:%.0f"):format(key, id, install.earned, math.floor(install.tax), install.untracked)) then
 			return false
 		end
 	end
-	for id, amount in pairs(member.payments) do
-		if not Send(("P:%s:%s:%.0f"):format(key, id, amount)) then return false end
-	end
-	return true
+	return true -- payments follow like everyone's, with the correction they belong to
 end
 
 local function TotalsText(id, install, sent)
@@ -1119,6 +1147,7 @@ function Broadcast()
 			sent = sent and Send(MonthText(id, n, entry))
 		end
 		sent = sent and (not mine.off or Send(OffText(id, mine)))
+		sent = sent and (not me.repaired or Send(("RP:%.0f"):format(me.repaired)))
 		if sent and Send(TotalsText(id, mine, me.sent)) then
 			dirty = false
 		end
@@ -1129,12 +1158,12 @@ function Broadcast()
 	if altsWanted then QueueAlts(guild) end
 	local payments = {}
 	for key, what in pairs(ledger) do
-		if what == "P" then
-			payments[#payments + 1] = key
-		else
+		if what == true then
 			if not SendRecords(guild, key) then return Soon(RETRY_SECONDS) end -- at the game's limit, the rest waits
-			ledger[key] = nil
+			local member = guild.members[key]
+			ledger[key] = member and (member.payments and member.payments[BANK] or member.withdrawn) and "P" or nil
 		end
+		if ledger[key] then payments[#payments + 1] = key end
 	end
 	local takers = {}
 	for _, name in ipairs(payments) do
@@ -1310,8 +1339,6 @@ function ns.CorrectPayment(name, total)
 	ns.Redraw()
 end
 
--- The guild master sets everyone's paid total to their deposits in the guild bank's money log, when the log
--- still holds every deposit. Returns a reason when it can't, or the number of members changed.
 -- The guild master sets every account's balance to zero: what it paid becomes its tax, through corrections on the
 -- main, and on alts when the main alone can't absorb a credit. Returns a reason when it can't, or the number of accounts.
 function ns.ClearBalances()
@@ -1339,18 +1366,23 @@ function ns.ClearBalances()
 	return nil, count
 end
 
+-- The guild master sets everyone's paid total to their deposits less withdrawals in the guild bank's money log,
+-- when the log still holds all of them. Returns a reason when it can't, or the number of members changed.
 function ns.Recount()
 	local guild = ns.Guild()
 	if not guild or not IsGuildLeader() then return "Only the guild master can recount payments." end
 	if not lastLog then return "Open the guild bank first, so that the addon can read its money log." end
 	if #lastLog >= BANK_LOG_SIZE then return "The money log is full, so older deposits are missing from it. Use Correct Payment instead." end
-	local totals = {}
+	local totals, repairs = {}, {}
 	for _, entry in ipairs(lastLog) do
 		local key = entry.name and Key(entry.name)
 		if entry.kind == "deposit" then
 			totals[key] = (totals[key] or 0) + entry.amount
 		elseif entry.kind == "withdraw" and key then
-			totals[key] = (totals[key] or 0) - entry.amount
+			repairs[key] = repairs[key] or (guild.members[key] and guild.members[key].repaired or 0)
+			local repair = math.min(entry.amount, repairs[key])
+			repairs[key] = repairs[key] - repair
+			totals[key] = (totals[key] or 0) - entry.amount + repair
 		end
 	end
 	local count = 0
@@ -1494,7 +1526,6 @@ local function ApplyPendingSettings()
 	for _, shared in ipairs(ready) do shared[1](guild, unpack(shared, 2)) end
 end
 
--- Untracked gold and time played without the addon, over all of a member's installs.
 -- Untracked gold and time without the addon that the guild master hasn't dismissed.
 function ns.Flagged(member)
 	local untracked, off, times = ns.Unseen(member)
@@ -1502,6 +1533,7 @@ function ns.Flagged(member)
 	return untracked - (seen and seen.untracked or 0), off - (seen and seen.off or 0), times
 end
 
+-- Untracked gold and time played without the addon, over all of a member's installs.
 function ns.Unseen(member)
 	local untracked, off, times = 0, 0, 0
 	for _, install in pairs(member.installs or {}) do
@@ -1613,6 +1645,12 @@ local function Record(guild, key, text, passedOn, relayed)
 			entry.kinds[kind] = math.max(entry.kinds[kind] or 0, math.min(tonumber(amount), MAX_COPPER))
 		end
 		ns.Refresh()
+		return true
+	end
+	local repaired = not passedOn and text:match("^RP:(%d+)$")
+	if repaired then
+		local member = Member(guild, key)
+		member.repaired = math.max(member.repaired or 0, math.min(tonumber(repaired), MAX_COPPER))
 		return true
 	end
 	local alts = text:match("^A:([^|]+)$")
@@ -1984,9 +2022,10 @@ handlers.TIME_PLAYED_MSG = function(total)
 end
 
 handlers.PLAYER_LOGOUT = function() -- also on /reload, which is how the addon gets turned off
-	if not playedAt or not StoolTrackerDB then return end
+	if not StoolTrackerDB then return end
 	StoolTrackerDB.played = StoolTrackerDB.played or {}
-	StoolTrackerDB.played[MyKey()] = playedThen + GetTime() - playedAt
+	-- without an answer this session, the old figure would make all of it look played without the addon
+	StoolTrackerDB.played[MyKey()] = playedAt and playedThen + GetTime() - playedAt or nil
 end
 
 local frame = CreateFrame("Frame")

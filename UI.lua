@@ -41,7 +41,9 @@ local function CreateRow(parent)
 		for _, entry in ipairs(row.group) do
 			if entry.pending > 0 then
 				payers[#payers + 1] = entry
+				local seen = ns.LogDeposits(entry.name, 3)
 				names[#names + 1] = GetMoneyString(entry.pending, true) .. " from " .. entry.name
+					.. (seen and "\n   money log, newest first: " .. seen or "\n   open the guild bank to see the money log")
 			end
 		end
 		StaticPopup_Show("STOOLTRACKER_APPROVE", table.concat(names, "\n"), nil, payers)
@@ -601,8 +603,8 @@ local function Build()
 						owed = RED_FONT_COLOR:WrapTextInColorCode(owed)
 					end
 					if group.pending > 0 then
-						local pending = NORMAL_FONT_COLOR:WrapTextInColorCode((canApprove and "" or "Pending ") .. GetMoneyString(group.pending, true))
-						owed = (canApprove or group.owed == 0 or group.pending == group.owed) and pending or owed .. " " .. pending
+						local pending = NORMAL_FONT_COLOR:WrapTextInColorCode("Pending " .. GetMoneyString(group.pending, true))
+						owed = group.owed == 0 and pending or owed .. " " .. pending
 					end
 				end
 				row[5]:SetText(owed)

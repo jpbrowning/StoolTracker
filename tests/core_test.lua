@@ -98,6 +98,9 @@ ChatFrame1 = {
 	UnregisterEvent = function() chatShown = false end,
 	RegisterEvent = function() chatShown = true end,
 }
+local repairCost = 0
+GetRepairAllCost = function() return repairCost, true end
+RepairAllItems = function() end
 local ns = {}
 local function trustAll() ns.PAYMENT_VERSION = "0" end -- most tests send payments without saying their version
 assert(loadfile("Ed25519.lua"))("StoolTracker", ns)
@@ -298,7 +301,7 @@ bankLog = { { "deposit", "Zed-Old", 9, 2 }, { "withdraw", "Zed-Old", 500, 1 }, {
 fire("GUILDBANKLOG_UPDATE")
 assert(owed("Al Bee") == 20, "a new deposit counts, someone else's withdrawal doesn't")
 assert(ns.Pending(guild.members["Al Bee"]) == 0, "and is no longer pending")
-assert(msgs[#msgs]:find("^[EP]:Al Bee:"), "and is announced")
+assert(("|" .. table.concat(msgs, "|")):find("|P:Al Bee:ba:", 1, true), "and is announced")
 fire("GUILDBANKLOG_UPDATE")
 assert(owed("Al Bee") == 20, "only once")
 bankLog = { { "deposit", "Al Bee", 5, 0 }, { "deposit", "Al-Bee", 40, 1 }, { "withdraw", "Zed-Old", 500, 2 } }
@@ -1478,4 +1481,110 @@ wipe(msgs)
 receive("?", "Off-Icer") tick()
 assert(table.concat(msgs, "|"):find("DS:Cra Sher:", 1, true), "passed on to whoever logs in")
 assert(ns.Dismiss("Cra Sher"):find("guild master"))
+
+-- a deposit that failed isn't counted when the same amount is spent later
+newcomer()
+delayed = nil
+leader, myRank = false, 3
+roster = { { "Boss-Man", 0 }, { "Jo-Smith", 3 } }
+guild.members["Jo Smith"] = { installs = { [StoolTrackerDB.install] = { earned = 10000, tax = 1000, untracked = 0 } }, payments = {}, sent = 0 }
+local jo = guild.members["Jo Smith"]
+hooks.DepositGuildBankMoney(700)
+now = now + 60
+money = money - 700 fire("PLAYER_MONEY")
+assert(jo.sent == 0, "spending the same amount a minute later isn't a deposit")
+hooks.DepositGuildBankMoney(700)
+money = money - 700 fire("PLAYER_MONEY")
+assert(jo.sent == 700, "a deposit that goes through still counts")
+-- paying with the bank closed says so
+local before = #printed
+local shown = GuildBankFrame.IsShown
+GuildBankFrame.IsShown = function() return false end
+StaticPopupDialogs.STOOLTRACKER_PAY.OnAccept(nil, { amount = 5 })
+GuildBankFrame.IsShown = shown
+assert(#printed == before + 1 and printed[#printed]:find("closed"), "tells the player")
+-- what the money log shows, for approving
+myRank = 1
+openBank()
+bankLog = { { "deposit", "Jo-Smith", 100, 2 }, { "deposit", "Al-Bee", 5, 1 }, { "deposit", "Jo-Smith", 200, 0 } }
+fire("GUILDBANKLOG_UPDATE")
+assert(ns.LogDeposits("Jo Smith", 3) == "200, 100" and ns.LogDeposits("Jo Smith", 1) == "200" and ns.LogDeposits("No Body", 3) == "none")
+
+-- after a correction or Clear Balances, a deposit is pending for its own amount only
+newcomer()
+delayed = nil
+leader, myRank = true, 0
+roster = { { "Jo-Smith", 0 } }
+assert(ns.SaveSettings("10", "lqvac", "1") == nil)
+guild.members["Jo Smith"] = { installs = { [StoolTrackerDB.install] = { earned = 9000000, tax = 900000, untracked = 0 } }, payments = {}, sent = 21416 }
+local self = guild.members["Jo Smith"]
+assert(ns.CorrectPayment("Jo Smith", 308180) == nil)
+hooks.DepositGuildBankMoney(48512)
+money = money - 48512 fire("PLAYER_MONEY")
+assert(self.sent == 21416 + 48512 and ns.Pending(self) == 48512, "pending is the deposit: " .. ns.Pending(self))
+ns.Approve("Jo Smith", select(3, totals("Jo Smith")) + ns.Pending(self))
+assert(select(3, totals("Jo Smith")) == 308180 + 48512 and ns.Pending(self) == 0, "approving adds just that")
+
+-- a deposit by a corrected member is passed on with the correction, and so is a withdrawal
+newcomer()
+delayed = nil
+leader, myRank = true, 0
+roster = { { "Jo-Smith", 0 }, { "Fix-Ed", 3 } }
+assert(ns.SaveSettings("10", "lqvac", "1") == nil)
+receive("T:fe:10000:1000:0:0", "Fix-Ed")
+assert(ns.CorrectPayment("Fix Ed", 500) == nil)
+local serial = guild.members["Fix Ed"].corrected.serial
+openBank()
+bankLog = { { "deposit", "Al-Bee", 5, 0 } }
+fire("GUILDBANKLOG_UPDATE")
+wipe(msgs)
+bankLog[2] = { "deposit", "Fix-Ed", 300, 0 }
+bankLog[3] = { "withdraw", "Fix-Ed", 40, 0 }
+fire("GUILDBANKLOG_UPDATE")
+local out = table.concat(msgs, "|")
+assert(out:find("Q:Fix Ed=800@" .. serial, 1, true) and out:find("D:Fix Ed=40@" .. serial, 1, true), out)
+assert(not out:find("P:Fix Ed", 1, true) and not out:find("E:Fix Ed", 1, true), "nothing another addon would ignore")
+-- no answer to /played before logging out: next time doesn't count it all
+StoolTrackerDB.played = { ["Jo Smith"] = 100 }
+local realRequest = RequestTimePlayed
+RequestTimePlayed = function() end
+fire("PLAYER_LOGIN")
+fire("PLAYER_LOGOUT")
+RequestTimePlayed = realRequest
+assert(StoolTrackerDB.played["Jo Smith"] == nil, "no stale figure kept")
+
+-- guild repairs show as withdrawals, and don't count against what was paid
+newcomer()
+delayed = nil
+leader, myRank = false, 3
+roster = { { "Boss-Man", 0 }, { "Jo-Smith", 3 }, { "Fix-Er", 3 } }
+wipe(msgs)
+repairCost = 151
+hooks.RepairAllItems(true)
+repairCost = 99
+hooks.RepairAllItems(false) -- paid ourselves
+hooks.RepairAllItems(true)
+assert(guild.members["Jo Smith"].repaired == 250, "our guild repairs are counted")
+assert(table.concat(msgs, "|"):find("RP:250", 1, true), "sent at once")
+-- an officer reading the log
+myRank = 1
+receive("T:fa:10000:1000:0:1000", "Fix-Er")
+receive("RP:700", "Fix-Er")
+receive("X:Fix Er:RP:99999", "Thief-Guy")
+local fixer = guild.members["Fix Er"]
+assert(fixer.repaired == 700, "only from the member")
+openBank()
+bankLog = { { "deposit", "Al-Bee", 5, 0 } }
+fire("GUILDBANKLOG_UPDATE")
+for _, entry in ipairs({ { "deposit", "Fix-Er", 1000, 0 }, { "withdraw", "Fix-Er", 400, 0 }, { "withdraw", "Fix-Er", 300, 0 }, { "withdraw", "Fix-Er", 500, 0 } }) do
+	bankLog[#bankLog + 1] = entry
+	fire("GUILDBANKLOG_UPDATE")
+end
+assert(select(3, totals("Fix Er")) == 500, "700 of repairs aren't withdrawals, the rest is: " .. select(3, totals("Fix Er")))
+-- the guild master's recount does the same
+leader, myRank = true, 0
+assert(ns.SaveSettings("10", "lqvac", "1") == nil)
+fixer.withdrawn = nil
+local problem = ns.Recount()
+assert(not problem and select(3, totals("Fix Er")) == 500, tostring(problem) .. " " .. select(3, totals("Fix Er")))
 io.write("ok", string.char(10))
